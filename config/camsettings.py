@@ -158,7 +158,8 @@ def update_system(req):
 
 # ---------------------------------------------------------------- 摄像头配置
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,31}$")
-DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|https?://[^\s\"'<>`]+|dshow:[^\"\x00-\x1f]{1,200})$")
+DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|(?:https?|rtsps?)://[^\s\"'<>`]+|dshow:[^\"\x00-\x1f]{1,200}"
+                       r"|bambu://bblp:[A-Za-z0-9]{4,32}@[A-Za-z0-9.\-]{1,253}(?::\d{1,5})?/?)$")
 RATE_RE = re.compile(r"^\d{1,5}[KM]$")
 CB_RE = re.compile(r"^[a-z]{2}=-?\d+(?:\.\d+)?(?::[a-z]{2}=-?\d+(?:\.\d+)?)*$")
 
@@ -187,7 +188,8 @@ def clean_camera(req, base=None):
         elif k == "device":
             v = str(v or "").strip()
             if not DEVICE_RE.match(v):
-                return None, "设备必须是 /dev/...、dshow:<摄像头名称> 或 http(s):// 地址"
+                return None, ("设备格式不正确: USB 摄像头请在下拉框里选择; 网络摄像头填 http(s):// 或 rtsp(s):// 地址; "
+                              "拓竹打印机请填写 IP 和 8 位访问码")
             cam[k] = v
         elif k == "printer":
             v = str(v or "").strip().rstrip("/")

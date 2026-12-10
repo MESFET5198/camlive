@@ -38,6 +38,43 @@ def is_http(dev):
     return str(dev or "").startswith(("http://", "https://"))
 
 
+def is_rtsp(dev):
+    """RTSP/RTSPS 网络摄像头, 例如拓竹 X1/H2D: rtsps://bblp:<访问码>@<IP>:322/streaming/live/1"""
+    return str(dev or "").startswith(("rtsp://", "rtsps://"))
+
+
+def is_bambu(dev):
+    """拓竹 P1/A1 原生摄像头(私有协议, 由 bambu.py 桥接成本机 MJPEG HTTP)"""
+    return str(dev or "").startswith("bambu://")
+
+
+def is_local(dev):
+    """本机 USB 摄像头(可以枚举分辨率/控制项)"""
+    return str(dev or "").startswith("/dev/") or is_dshow(dev)
+
+
+# bambu.py 桥接服务的本机端口(server.py 启动时设置, 子进程通过环境变量拿到)
+BAMBU_PORT = int(os.environ.get("CAMLIVE_BAMBU_PORT") or 18090)
+
+
+def effective_device(cam):
+    """ffmpeg 实际读取的地址: 拓竹 P1/A1 换成本机桥接的 MJPEG 地址, 其他原样返回"""
+    dev = str((cam or {}).get("device", ""))
+    if is_bambu(dev):
+        return "http://127.0.0.1:%d/bambu/%s/webcam/?action=stream" % (BAMBU_PORT, cam["id"])
+    return dev
+
+
+def mask_device(dev):
+    """页面上显示设备时隐藏访问码/密码"""
+    return re.sub(r"(://[^:/@]+:)[^@/]+@", r"\1****@", str(dev or ""))
+
+
+# 网络 MJPEG 流的时间戳: ffmpeg 读 multipart MJPEG 时按 25fps 计时, 源帧率低时(拓竹 P1/A1 只有几帧)
+# 视频会越来越慢、越来越落后; 用到达时间重新打时间戳, 后面的 -r 再补齐成固定帧率
+REALTIME_PTS = "setpts=(RTCTIME-RTCSTART)/(TB*1000000)"
+
+
 def ffpath(p):
     """ffmpeg tee 的输出文件名会按反斜杠转义, Windows 路径统一改成正斜杠"""
     return p.replace("\\", "/") if WINDOWS else p
@@ -182,10 +219,14 @@ def list_audio_devices():
 # ---------------- ffmpeg 输入参数 ----------------
 
 def video_input_args(cam):
-    """摄像头 -> ffmpeg 输入参数(不含 http 网络摄像头)"""
-    dev = cam.get("device", "/dev/video0")
+    """摄像头 -> ffmpeg 输入参数(不含滤镜; 网络 MJPEG 需要另加 REALTIME_PTS)"""
+    dev = effective_device(cam) or "/dev/video0"
     w, h, fps = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
     fmt = cam.get("input_format", "mjpeg")
+    if is_http(dev):
+        return ["-f", "mpjpeg", "-thread_queue_size", "512", "-i", dev]
+    if is_rtsp(dev):
+        return ["-rtsp_transport", "tcp", "-thread_queue_size", "512", "-i", dev]
     if is_dshow(dev):
         a = ["-f", "dshow", "-thread_queue_size", "512", "-rtbufsize", "256M",
              "-video_size", "%dx%d" % (w, h), "-framerate", str(fps)]

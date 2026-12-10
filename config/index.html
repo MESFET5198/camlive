@@ -308,6 +308,7 @@ function el(tag, attrs, html) {
   if (html != null) e.innerHTML = html;
   return e;
 }
+function maskDev(d) { return String(d || "").replace(/(:\/\/[^:\/@]+:)[^@\/]+@/, "$1****@"); }
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
     return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
@@ -1188,7 +1189,7 @@ var Settings = {
     card.open = !isNew && this.focus === cam.id;
     var sum = el("summary");
     sum.innerHTML = "<b>" + esc(isNew ? "新摄像头" : cam.name || cam.id) + "</b><small>" +
-      esc(isNew ? "" : cam.id + " · " + cam.device + (cam.printer ? " · 打印机 " + cam.printer.replace(/^https?:\/\//, "") : "")) + "</small>";
+      esc(isNew ? "" : cam.id + " · " + maskDev(cam.device) + (cam.printer ? " · 打印机 " + cam.printer.replace(/^https?:\/\//, "") : "")) + "</small>";
     card.appendChild(sum);
     var form = el("div", {class: "sform"}), fs = null, inputs = {};
     if (isNew) {
@@ -1322,34 +1323,63 @@ var Settings = {
 
   /* ---------- 摄像头选择: 下拉选本机摄像头 / 网络摄像头手动填地址, 再从支持的分辨率里选 ---------- */
   deviceField: function (w, input, v, inputs) {
-    var self = this, NET = "__net__";
+    var self = this, NET = "__net__", BAMBU = "__bambu__";
     var sel = el("select"), refresh = el("button", {class: "btn", type: "button", title: "重新检测摄像头"}, "↻ 刷新");
     var row = el("div", {class: "row"}), fmtSel = el("select", {hidden: ""}), note = el("span", {class: "test-res"});
+    /* 拓竹: 型号 + IP + 访问码 -> rtsps://(X1/H2D 系列) 或 bambu://(P1/A1 系列) */
+    var bb = el("div", {class: "row bambu", hidden: ""});
+    var bModel = el("select"), bIp = el("input", {type: "text", placeholder: "打印机 IP，如 192.168.1.60"}),
+      bCode = el("input", {type: "text", placeholder: "访问码(8位)", maxlength: "32"});
+    [["p1", "P1P / P1S / A1 / A1 mini"], ["x1", "X1 / X1C / X1E / H2D / P2S"]].forEach(function (o) {
+      bModel.appendChild(el("option", {value: o[0]}, o[1]));
+    });
+    bModel.style.flex = "1.3";
+    bb.appendChild(bModel); bb.appendChild(bIp); bb.appendChild(bCode);
+    var bHint = el("span", {class: "hint", hidden: ""},
+      "访问码和 IP 在打印机屏幕「设置 → 网络/WLAN」里查看。X1/H2D 系列需在打印机上打开「局域网模式 → LAN Only Liveview」。" +
+      "P1/A1 系列摄像头只有约 1~5 帧/秒；同一时间只能有一个程序连接打印机摄像头（看画面时关掉 Bambu Studio / Handy 的摄像头）。");
     row.appendChild(sel); row.appendChild(refresh);
-    w.appendChild(row); w.appendChild(input); w.appendChild(fmtSel); w.appendChild(note);
+    w.appendChild(row); w.appendChild(input); w.appendChild(bb); w.appendChild(bHint); w.appendChild(fmtSel); w.appendChild(note);
+    function bambuParse(v) {
+      var m = /^bambu:\/\/bblp:([^@]+)@([^:/]+)/.exec(v) || null, x;
+      if (m) return {model: "p1", code: m[1], ip: m[2]};
+      x = /^rtsps:\/\/bblp:([^@]+)@([^:/]+):322\/streaming\/live\/1/.exec(v);
+      return x ? {model: "x1", code: x[1], ip: x[2]} : null;
+    }
+    function bambuCompose() {
+      var ip = bIp.value.trim(), code = bCode.value.trim();
+      input.value = !ip || !code ? "" : bModel.value === "x1"
+        ? "rtsps://bblp:" + code + "@" + ip + ":322/streaming/live/1" : "bambu://bblp:" + code + "@" + ip;
+    }
+    [bModel, bIp, bCode].forEach(function (i) { i.addEventListener("input", bambuCompose); i.addEventListener("change", bambuCompose); });
     input.placeholder = "http://192.168.1.50/webcam/?action=stream";
     function fill(devs) {
       sel.innerHTML = "";
       sel.appendChild(el("option", {value: ""}, devs.length ? "— 选择摄像头 —" : "— 没有检测到摄像头 —"));
       devs.forEach(function (d) { sel.appendChild(el("option", {value: d.path}, esc(d.name))); });
       var cur = input.value.trim();
-      if (cur && !/^https?:/.test(cur) && !devs.some(function (d) { return d.path === cur; }))
+      if (cur && !/^(https?|rtsps?|bambu):/.test(cur) && !devs.some(function (d) { return d.path === cur; }))
         sel.appendChild(el("option", {value: cur}, esc(cur + "（当前设置，未检测到）")));
-      sel.appendChild(el("option", {value: NET}, "网络摄像头（填写地址）…"));
-      sel.value = !cur ? "" : /^https?:/.test(cur) ? NET : cur;
+      sel.appendChild(el("option", {value: BAMBU}, "拓竹 Bambu 打印机摄像头…"));
+      sel.appendChild(el("option", {value: NET}, "网络摄像头（http / rtsp 地址）…"));
+      var bp = bambuParse(cur);
+      if (bp) { bModel.value = bp.model; bIp.value = bp.ip; bCode.value = bp.code; }
+      sel.value = !cur ? "" : bp ? BAMBU : /^(https?|rtsps?):/.test(cur) ? NET : cur;
       sync(false);
     }
     function sync(fromUser) {
-      var net = sel.value === NET;
+      var net = sel.value === NET, isB = sel.value === BAMBU;
       input.hidden = !net;
-      if (net) { if (fromUser && !/^https?:/.test(input.value)) { input.value = "http://"; input.focus(); } }
+      bb.hidden = bHint.hidden = !isB;
+      if (net) { if (fromUser && !/^(https?|rtsps?):/.test(input.value)) { input.value = "http://"; input.focus(); } }
+      else if (isB) { bambuCompose(); if (fromUser) bIp.focus(); }
       else input.value = sel.value;
       loadFormats();
     }
     function loadFormats() {
       fmtSel.hidden = true; note.textContent = "";
       var dev = sel.value;
-      if (!dev || dev === NET) return;
+      if (!dev || dev === NET || dev === BAMBU) return;
       var fmt = inputs.input_format ? inputs.input_format.value : "mjpeg";
       note.className = "test-res"; note.textContent = "读取摄像头支持的分辨率…";
       api("api/settings/formats?device=" + encodeURIComponent(dev) + "&input_format=" + encodeURIComponent(fmt))

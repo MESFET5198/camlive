@@ -85,19 +85,19 @@ def build(cam, webroot=None, rtsp=None):
     cid = cam["id"]
     webroot = webroot or P.WEBROOT
     rtsp = rtsp or os.environ.get("MEDIAMTX_RTSP", "rtsp://mediamtx:8554")
-    dev = cam.get("device", "/dev/video0")
+    dev = P.effective_device(cam) or "/dev/video0"
     w, h, fps = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
     bitrate = cam.get("bitrate") or "4M"
     bufsize = cam.get("bufsize") or "8M"
 
     # ---------- 输入 ----------
     vf = []
+    inp = P.video_input_args(cam)
     if P.is_http(dev):
-        # 网络 MJPEG 摄像头(例如打印机自带 Crowsnest 摄像头)
-        inp = ["-f", "mpjpeg", "-thread_queue_size", "512", "-i", dev]
-        vf.append("scale=%d:%d" % (w, h))
-    else:
-        inp = P.video_input_args(cam)
+        # 网络 MJPEG 摄像头(打印机自带 Crowsnest 摄像头、拓竹 P1/A1 桥接): 按到达时间打时间戳
+        vf += [P.REALTIME_PTS, "scale=%d:%d" % (w, h)]
+    elif P.is_rtsp(dev):
+        vf.append("scale=%d:%d" % (w, h))   # 拓竹 X1/H2D 等 RTSP 摄像头
 
     # ---------- 声音 ----------
     # 先试开一下麦克风: 打不开(没插/被占用)就只推画面, 不能因为声音把视频也弄挂
@@ -108,8 +108,9 @@ def build(cam, webroot=None, rtsp=None):
                 ["-t", "0.3", "-f", "null", "-"])
         if r.returncode == 0:
             log(cid, "live audio enabled: %s" % adev)
-            # 两路输入时间戳都用系统时钟, 声画才能对齐(v4l2/ALSA 本身就是; 网络 MJPEG 和 DirectShow 需要强制)
-            if P.is_http(dev) or P.is_dshow(dev):
+            # 两路输入时间戳都用系统时钟, 声画才能对齐(v4l2/ALSA 本身就是; DirectShow 需要强制,
+            # 网络 MJPEG 已经用 REALTIME_PTS 按到达时间计时)
+            if P.is_dshow(dev) or P.is_rtsp(dev):
                 inp = ["-use_wallclock_as_timestamps", "1"] + inp
             aud = P.audio_input_args(adev)
             if P.is_dshow(adev):
@@ -158,7 +159,7 @@ def main():
     if not cam:
         sys.exit(1)
     dev = cam.get("device", "")
-    if not P.WINDOWS and not P.is_http(dev):
+    if not P.WINDOWS and dev.startswith("/dev/"):
         v4l2_set_format(cid, dev, int(cam.get("width", 1280)), int(cam.get("height", 720)))
     cmd = build(cam)
     if cam.get("webrtc"):

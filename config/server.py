@@ -14,6 +14,7 @@ import urllib.request
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import bambu
 import camaudio
 import camplatform as P
 import camsettings
@@ -573,6 +574,7 @@ class StreamManager:
 
     def __init__(self):
         self.procs = {}
+        self.started = {}   # cid -> 启动时间: 刚启动还没出第一个片段时不算卡死
         self.sleeping = {}
         self.sleep_reason = {}
 
@@ -594,7 +596,7 @@ class StreamManager:
             AUDIO.release_mic(cid)   # 麦克风交给推流, 录音之后改从直播流接着录
         if cam.get("mode") == "mjpeg":
             cmd = [P.PYTHON, os.path.join(P.APP_DIR, "mjpeg_server.py"), cid,
-                   cam["device"], str(self.mjpeg_port(cid))]
+                   P.effective_device(cam), str(self.mjpeg_port(cid))]
         elif P.WINDOWS:
             # Windows 没有 exec: 直接启动 ffmpeg, 这样停止推流时能直接结束它
             cmd = run_stream.build(cam, WEBROOT)
@@ -603,6 +605,7 @@ class StreamManager:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=logf or subprocess.DEVNULL, **P.POPEN_FLAGS)
         self.procs[cid] = p
+        self.started[cid] = time.time()
         return p
 
     def stop_cam(self, cid):
@@ -639,6 +642,8 @@ class StreamManager:
                 except OSError:
                     stale = True
             n = self.stale_cnt.get(cid, 0)
+            if stale and p.poll() is None and time.time() - self.started.get(cid, 0) < 30:
+                continue    # 启动宽限期: 探测输入 + 第一个 2 秒片段, 网络/低帧率摄像头可能要十几秒
             if p.poll() is None and not stale:
                 self.stale_cnt[cid] = 0
                 continue
@@ -744,17 +749,15 @@ class TimelapseManager:
 
     def _cmd(self, cid, d, start_number=None):
         cam = get_cam(cid) or {}
-        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-rw_timeout", "15000000",
-                "-fflags", "+discardcorrupt",
-                "-live_start_index", "-1",
-                "-i", (cam.get("device") if str(cam.get("device", "")).startswith(("http://", "https://"))
-                       else os.path.join(WEBROOT, cid + ".m3u8")),
-                "-vf", "fps=1/%d" % TIMELAPSE_INTERVAL]
-        if str(cam.get("device", "")).startswith(("http://", "https://")):
-            args[args.index("-live_start_index"):args.index("-live_start_index") + 2] = []
-            args.insert(args.index("-i"), "-f")
-            args.insert(args.index("-i"), "mpjpeg")
+        dev = P.effective_device(cam)
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rw_timeout", "15000000",
+                "-fflags", "+discardcorrupt"]
+        if P.is_http(dev):
+            # 网络 MJPEG 直接抓; 按到达时间计时, 否则低帧率源的抓帧间隔会被拉长
+            args += ["-f", "mpjpeg", "-i", dev, "-vf", "%s,fps=1/%d" % (P.REALTIME_PTS, TIMELAPSE_INTERVAL)]
+        else:
+            args += ["-live_start_index", "-1", "-i", os.path.join(WEBROOT, cid + ".m3u8"),
+                     "-vf", "fps=1/%d" % TIMELAPSE_INTERVAL]
         if start_number is not None:
             args += ["-start_number", str(start_number)]
         args += ["-f", "image2", "-q:v", "2",
@@ -764,9 +767,9 @@ class TimelapseManager:
     def _spawn(self, cid, d, start_number):
         os.makedirs(d, exist_ok=True)
         cam = get_cam(cid) or {}
-        device = str(cam.get("device", ""))
+        device = P.effective_device(cam)
         snapshot_url = None
-        if device.startswith(("http://", "https://")):
+        if P.is_http(device) and "action=stream" in device:
             snapshot_url = device.replace("action=stream", "action=snapshot")
         elif cam.get("mode") == "mjpeg":
             # MJPEG 模式没有 HLS 清单, 直接向本机 mjpeg_server 要单帧
@@ -840,7 +843,7 @@ class TimelapseManager:
 
     @staticmethod
     def _raw_rotate(cam):
-        if str(cam.get("device", "")).startswith(("http://", "https://")):
+        if P.is_http(P.effective_device(cam)):
             return int(cam.get("rotate", 0) or 0) % 360
         return 0
 
@@ -853,11 +856,12 @@ class TimelapseManager:
         nums = [int(m.group(1)) for f in glob.glob(os.path.join(d, "frame_*.jpg"))
                 for m in [re.search(r"frame_(\d+)\.jpg$", f)] if m]
         out = os.path.join(d, "frame_%06d.jpg" % (max(nums, default=0) + 1))
-        device = str(cam.get("device", ""))
+        device = P.effective_device(cam)
         data = b""
         try:
             if device.startswith(("http://", "https://")) and "action=stream" in device:
-                with urllib.request.urlopen(device.replace("action=stream", "action=snapshot"), timeout=10) as r:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(device.replace("action=stream", "action=snapshot"), timeout=20) as r:
                     data = r.read()
             elif device.startswith(("http://", "https://")):
                 data = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -1097,7 +1101,7 @@ class Handler(SimpleHTTPRequestHandler):
         online = (STREAMS.procs.get(cam["id"]) is not None and
                   STREAMS.procs[cam["id"]].poll() is None) if cam.get("mode") == "mjpeg" else is_online(cam["id"])
         return {"id": cam["id"], "name": cam_display_name(cam),
-                "device": cam["device"],
+                "device": P.mask_device(cam["device"]),
                 "sleeping": STREAMS.sleeping.get(cam["id"], False),
                 "sleep_reason": STREAMS.sleep_reason.get(cam["id"]),
                 "mode": cam.get("mode", "h264"),
@@ -1196,7 +1200,7 @@ class Handler(SimpleHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             dev = (q.get("device") or [""])[0]
             fmt = (q.get("input_format") or ["mjpeg"])[0]
-            if not camsettings.DEVICE_RE.match(dev) or P.is_http(dev) or fmt not in ("mjpeg", "h264", "yuyv422"):
+            if not camsettings.DEVICE_RE.match(dev) or not P.is_local(dev) or fmt not in ("mjpeg", "h264", "yuyv422"):
                 self._json({"formats": []})
                 return
             try:
@@ -1309,7 +1313,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not cam:
                 self._json({"error": "no such camera"}, 404)
                 return
-            if str(cam.get("device", "")).startswith(("http://", "https://")):
+            if not P.is_local(cam.get("device")):
                 controls, formats = {}, []
             else:
                 try:
@@ -1610,7 +1614,7 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             self._json({"error": "bad json"}, 400)
             return
-        if str(cam.get("device", "")).startswith(("http://", "https://")):
+        if not P.is_local(cam.get("device")):
             controls = {}
         else:
             try:
@@ -1718,6 +1722,9 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8081
     init_data_dir()
+    # 拓竹 P1/A1 摄像头桥接(只监听本机); 子进程(run_stream.py/mjpeg_server.py)通过环境变量拿到端口
+    os.environ["CAMLIVE_BAMBU_PORT"] = str(P.BAMBU_PORT)
+    BAMBU = bambu.BridgeServer(P.BAMBU_PORT, lambda cid: (get_cam(cid) or {}).get("device"))
     STREAMS = StreamManager()
     PRINTERS = PrinterMonitor()
     TIMELAPSE = TimelapseManager()
