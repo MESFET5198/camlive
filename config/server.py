@@ -543,6 +543,16 @@ def switch_config(cam, w, h, fps):
     return ok
 
 
+def live_audio(cam):
+    """直播带声音: 麦克风由推流进程使用(仅 h264 推流模式)"""
+    return bool(cam and cam.get("audio_live") and cam.get("audio_device") and cam.get("mode") != "mjpeg")
+
+
+def live_audio_source(cam):
+    """直播带声音时录音从本机 HLS 取声音(麦克风被推流占用)"""
+    return os.path.join(WEBROOT, cam["id"] + ".m3u8") if live_audio(cam) else None
+
+
 class StreamManager:
     """统一管理每个摄像头的流进程: h264 -> run_stream.sh(HLS), mjpeg -> mjpeg_server.py"""
 
@@ -565,6 +575,8 @@ class StreamManager:
             logf = open(os.path.join(LOGDIR, "cam-%s.log" % cid), "ab")
         except OSError:
             logf = None
+        if live_audio(cam) and AUDIO is not None:
+            AUDIO.release_mic(cid)   # 麦克风交给推流, 录音之后改从直播流接着录
         if cam.get("mode") == "mjpeg":
             cmd = ["python3", "/app/mjpeg_server.py", cid,
                    cam["device"], str(self.mjpeg_port(cid))]
@@ -659,6 +671,8 @@ class StreamManager:
                 continue
             if st in FINISHED_STATES:
                 # 打印完成: 仅在没有观众(页面关闭45s)时休眠, 避免正在观看时流被停掉
+                if live_audio(cam) and AUDIO is not None and AUDIO.status(cid) and not AUDIO.status(cid)["auto"]:
+                    continue    # 正在从直播流手动录音, 先不休眠
                 if time.time() - LAST_SEEN[0] > 45:
                     self.stop_cam(cid)
                     self.sleeping[cid] = True
@@ -690,6 +704,8 @@ class StreamManager:
             cid = cam["id"]
             if self.sleeping.get(cid):
                 continue
+            if live_audio(cam) and AUDIO is not None and AUDIO.status(cid):
+                continue    # 正在从直播流录音, 不能休眠
             if time.time() - LAST_SEEN[0] > 45:
                 self.stop_cam(cid)
                 self.sleeping[cid] = True
@@ -1078,6 +1094,7 @@ class Handler(SimpleHTTPRequestHandler):
                 "online": online,
                 "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False,
                 "audio": bool(cam.get("audio_device")),
+                "audio_live": live_audio(cam),
                 "recording": AUDIO.status(cam["id"]) if AUDIO else None}
 
     def _send_file(self, p, ctype, download=False):
@@ -1349,6 +1366,10 @@ class Handler(SimpleHTTPRequestHandler):
             if any(a["device"] == dev for a in AUDIO.active.values()):
                 self._json({"error": "这个麦克风正在录音, 先停止录音再试听"}, 409)
                 return
+            if any(live_audio(c) and c.get("audio_device") == dev and STREAMS.procs.get(c["id"])
+                   and STREAMS.procs[c["id"]].poll() is None for c in load_cams()):
+                self._json({"error": "这个麦克风正用于直播声音, 直接打开画面听即可(或先关闭「直播带声音」再试听)"}, 409)
+                return
             data, err = camaudio.test_clip(dev, 3)
             if err:
                 self._json({"error": err}, 502)
@@ -1412,7 +1433,9 @@ class Handler(SimpleHTTPRequestHandler):
                 cams = load_cams()
             cams = [cam if c.get("id") == cid else c for c in cams]
             save_cams(cams)
-            restart = any(old.get(k) != cam.get(k) for k in camsettings.STREAM_FIELDS)
+            restart = (any(old.get(k) != cam.get(k) for k in camsettings.STREAM_FIELDS)
+                       or live_audio(old) != live_audio(cam)
+                       or (live_audio(cam) and old.get("audio_device") != cam.get("audio_device")))
             if restart and not STREAMS.sleeping.get(cid):
                 STREAMS.start_cam(cam)
             if old.get("light_auto") and not cam.get("light_auto") and LIGHT_AUTOMATION:
@@ -1664,7 +1687,7 @@ if __name__ == "__main__":
     STREAMS = StreamManager()
     PRINTERS = PrinterMonitor()
     TIMELAPSE = TimelapseManager()
-    AUDIO = camaudio.Recorder(TIMELAPSE_ROOT)
+    AUDIO = camaudio.Recorder(TIMELAPSE_ROOT, live_audio_source)
     LIGHT_AUTOMATION = LightAutomation()
     LAST_SEEN = [time.time()]  # 页面心跳(任意观众)
     for cam in load_cams():

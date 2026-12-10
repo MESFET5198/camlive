@@ -2,6 +2,7 @@
 
 与视频推流完全独立: 推流、延时摄影都不受影响; 录音进程只在录音时打开麦克风。
 注意 ALSA 采集设备通常是独占的, 同一个麦克风同一时间只能被一个进程使用。
+所以开启「直播带声音」(audio_live)后, 麦克风交给推流进程, 录音改为从本机 HLS 直播流里取声音。
 
 录音文件: <root>/<摄像头id>/audio/YYYYmmdd_HHMMSS[_标签].mp3
 """
@@ -66,6 +67,14 @@ def ffmpeg_cmd(device, out_path, seconds=MAX_SECONDS):
              "-flush_packets", "1", "-f", "mp3", out_path])
 
 
+def stream_cmd(m3u8, out_path, seconds=MAX_SECONDS):
+    """从本机 HLS 直播流取声音录成 MP3(开启直播带声音时用)"""
+    return (["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-live_start_index", "-1", "-i", m3u8, "-map", "0:a:0", "-vn",
+             "-t", str(int(seconds)), "-ac", "1", "-c:a", "libmp3lame", "-b:a", AUDIO_BITRATE,
+             "-flush_packets", "1", "-f", "mp3", out_path])
+
+
 def test_clip(device, seconds=3):
     """录一小段用于在设置页试听; 返回 (mp3 bytes, 错误信息)"""
     fd, path = tempfile.mkstemp(suffix=".mp3")
@@ -90,7 +99,9 @@ def friendly_error(stderr):
     s = (stderr or "").strip()
     low = s.lower()
     if "device or resource busy" in low:
-        return "麦克风正被占用(可能正在录音)"
+        return "麦克风正被占用(可能正在录音或直播声音)"
+    if "matches no streams" in low:
+        return "直播流里没有声音(推流时麦克风打不开? 查看摄像头日志)"
     if "no such file" in low or "no such device" in low or "cannot open audio device" in low:
         return "找不到这个麦克风, 检查设备是否插好、容器是否映射了 /dev/snd"
     return s.splitlines()[-1][:200] if s else ""
@@ -99,8 +110,12 @@ def friendly_error(stderr):
 class Recorder:
     """每个摄像头最多一个录音进程"""
 
-    def __init__(self, root):
+    def __init__(self, root, stream_source=None):
+        """stream_source(cam) -> 直播带声音时返回本机 m3u8 路径, 否则 None(直接录麦克风)"""
         self.root = root
+        self.stream_source = stream_source or (lambda cam: None)
+        self.resume = {}      # cid -> {auto, label}: 因切换声音来源而中断、需要接着录的
+        self.growth = {}      # cid -> (文件大小, 时间): 检测从直播流录音卡住
         self.lock = threading.Lock()
         self.active = {}      # cid -> {proc, path, started, auto, device}
         self.errors = {}      # cid -> 最近一次错误
@@ -125,6 +140,14 @@ class Recorder:
         cid, device = cam["id"], cam.get("audio_device")
         if not device:
             return None, "这个摄像头没有设置麦克风"
+        src = self.stream_source(cam)
+        if src:
+            try:
+                fresh = time.time() - os.path.getmtime(src) < 15
+            except OSError:
+                fresh = False
+            if not fresh:
+                return None, "直播带声音已开启, 录音取自直播流, 但直播当前没有在运行(休眠中?)"
         with self.lock:
             if cid in self.active:
                 return self.active[cid], None
@@ -138,24 +161,39 @@ class Recorder:
             if label:
                 name += "_" + label
             path = os.path.join(d, name + ".mp3")
-            proc = subprocess.Popen(ffmpeg_cmd(device, path), stdin=subprocess.DEVNULL,
+            cmd = stream_cmd(src, path) if src else ffmpeg_cmd(device, path)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            a = {"proc": proc, "path": path, "started": time.time(), "auto": auto, "device": device}
+            a = {"proc": proc, "path": path, "started": time.time(), "auto": auto, "device": device,
+                 "source": src or device, "label": label}
             self.active[cid] = a
             self.errors.pop(cid, None)
+            self.growth[cid] = (0, time.time())
         # ffmpeg 打不开设备会立刻退出: 等一下, 直接把错误返回给页面
         time.sleep(0.8)
         if proc.poll() is not None:
             self._reap(cid, a)
+            try:
+                os.unlink(path)   # 没录起来的文件不保留(从直播流录时里面可能是推流重启前的旧声音)
+            except OSError:
+                pass
             return None, self.errors.get(cid) or "录音进程退出"
-        print("[audio] %s 开始录音%s -> %s" % (cid, "(打印自动)" if auto else "", path), flush=True)
+        self.resume.pop(cid, None)
+        print("[audio] %s 开始录音%s%s -> %s" % (cid, "(打印自动)" if auto else "",
+                                              "(取自直播流)" if src else "", path), flush=True)
         return a, None
 
-    def stop(self, cid):
+    def stop(self, cid, resume=False):
+        """resume=True: 只是暂时让出麦克风/切换来源, watch 会接着录(新文件)"""
         with self.lock:
             a = self.active.pop(cid, None)
+            if not resume:
+                self.resume.pop(cid, None)
         if not a:
             return None
+        if resume:
+            self.resume[cid] = {"auto": a["auto"], "label": a.get("label", "")}
+            self.error_ts[cid] = time.time()   # 给推流几秒重启, 避免读到旧的播放列表
         p = a["proc"]
         if p.poll() is None:
             p.terminate()  # ffmpeg 收到 SIGTERM 会正常写完文件
@@ -166,6 +204,12 @@ class Recorder:
         print("[audio] %s 停止录音 %s" % (cid, a["path"]), flush=True)
         self._drop_if_empty(a["path"])
         return a
+
+    def release_mic(self, cid):
+        """推流要打开麦克风(直播带声音): 正在直接录麦克风的先停下, 之后改从直播流接着录"""
+        a = self.active.get(cid)
+        if a and a["source"] == a["device"]:
+            self.stop(cid, resume=True)
 
     def _reap(self, cid, a):
         """进程意外退出: 记录错误, 移出 active"""
@@ -202,8 +246,39 @@ class Recorder:
             if not cam or cam.get("audio_device") != a["device"]:
                 self.stop(cid)
                 continue
+            from_stream = a["source"] != a["device"]
+            if a["source"] != (self.stream_source(cam) or a["device"]):
+                self.stop(cid, resume=True)     # 开/关了直播带声音: 换来源接着录
+                continue
             if a["proc"].poll() is not None:
                 self._reap(cid, a)   # 打印自动录音会在下面重新开始
+                if from_stream:      # 直播流中断(推流重启等): 手动录音也接着录
+                    self.resume[cid] = {"auto": a["auto"], "label": a.get("label", "")}
+                    self.error_ts[cid] = time.time()
+                continue
+            if from_stream:
+                # 推流重启后 ffmpeg 可能停在旧的播放列表上不退出: 文件 20s 不增长就重开
+                try:
+                    size = os.path.getsize(a["path"])
+                except OSError:
+                    size = 0
+                last, ts = self.growth.get(cid, (0, time.time()))
+                if size != last:
+                    self.growth[cid] = (size, time.time())
+                elif time.time() - ts > 20:
+                    print("[audio] %s 直播流录音卡住, 重新开始" % cid, flush=True)
+                    self.stop(cid, resume=True)
+        for cid, r in list(self.resume.items()):
+            cam = cams_by_id.get(cid)
+            if not cam or not cam.get("audio_device"):
+                self.resume.pop(cid, None)
+                continue
+            if cid in self.active or time.time() - self.error_ts.get(cid, 0) < 6:
+                continue
+            a, err = self.start(cam, auto=r["auto"], label=r["label"])
+            if err:
+                self.error_ts[cid] = time.time()
+                self.errors[cid] = err
         for cid, cam in cams_by_id.items():
             if not cam.get("audio_print") or not cam.get("audio_device") or not cam.get("printer"):
                 continue

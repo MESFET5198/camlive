@@ -162,7 +162,7 @@ DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|https?://[^\s\"'<>`]+)$")
 RATE_RE = re.compile(r"^\d{1,5}[KM]$")
 CB_RE = re.compile(r"^[a-z]{2}=-?\d+(?:\.\d+)?(?::[a-z]{2}=-?\d+(?:\.\d+)?)*$")
 
-BOOL_FIELDS = ("audio_print", "auto_name", "webrtc", "timelapse", "light_auto", "sleep", "sleep_no_viewer",
+BOOL_FIELDS = ("audio_print", "audio_live", "auto_name", "webrtc", "timelapse", "light_auto", "sleep", "sleep_no_viewer",
                "sharpen", "sharpen_until_next_print", "usb_reset")
 INT_FIELDS = {"timelapse_hold": (0, 60), "width": (160, 7680), "height": (120, 4320), "fps": (1, 120),
               "max_width": (0, 7680), "max_height": (0, 4320)}

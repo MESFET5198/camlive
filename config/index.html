@@ -251,6 +251,7 @@ body.solo .cam.focus .stage{aspect-ratio:auto;height:calc(100vh - 230px);min-hei
       <span class="chip spec"></span>
       <div class="cam-actions">
         <div class="seg src" hidden><button data-src="webrtc">WebRTC</button><button data-src="hls">HLS</button></div>
+        <button class="btn icon b-snd" title="打开声音" hidden>🔇</button>
         <button class="btn icon b-mic" title="开始录音" hidden>🎙</button>
         <button class="btn icon b-set" title="设置">⚙</button>
         <button class="btn icon b-solo" title="单画面">⤢</button>
@@ -486,6 +487,7 @@ function Camera(info) {
   }
   this.q(".b-set").onclick = function () { self.toggleSettings(); };
   this.q(".b-mic").onclick = function () { self.toggleRecord(); };
+  this.q(".b-snd").onclick = function () { self.setSound(!self.soundOn); };
   this.q(".b-solo").onclick = function () { App.solo(self.id); };
   this.q(".b-fs").onclick = function () { self.fullscreen(); };
   this.q(".stage").ondblclick = function () { self.fullscreen(); };
@@ -567,7 +569,7 @@ Camera.prototype.applyView = function (force) {
   else {
     var u = (App.info.webrtc_url || "http://{host}:8889/{id}/")
       .replace("{host}", location.hostname).replace("{id}", encodeURIComponent(this.id));
-    this.frame.src = u + (u.indexOf("?") < 0 ? "?" : "&") + "controls=false&muted=true&autoplay=true&playsinline=true";
+    this.frame.src = u + (u.indexOf("?") < 0 ? "?" : "&") + "controls=false&muted=" + !this.soundOn + "&autoplay=true&playsinline=true";
   }
 };
 Camera.prototype.onPlayer = function (st, why) {
@@ -590,8 +592,23 @@ Camera.prototype.updateStatus = function (d) {
   this.q(".chip.rec").hidden = !d.timelapse;
   this.setRecording(d.recording || null);
   this.q(".b-mic").hidden = !d.audio;
+  this.q(".b-snd").hidden = !d.audio_live;
+  if (!d.audio_live && this.soundOn) this.setSound(false);
   this.setAspect(d.width, d.height);
   if (wasSleeping !== d.sleeping || oldMode !== d.mode || !this.view) this.applyView(true);
+};
+
+/* ---------- 直播声音: 默认静音(浏览器只允许静音自动播放), 点 🔇 打开 ---------- */
+Camera.prototype.setSound = function (on) {
+  this.soundOn = on;
+  var b = this.q(".b-snd");
+  b.textContent = on ? "🔊" : "🔇";
+  b.title = on ? "关闭声音" : "打开声音";
+  b.classList.toggle("on", on);
+  this.video.muted = !on;
+  if (on && this.view === "hls" && this.video.paused) this.video.play().catch(function () {});
+  /* WebRTC 播放器在 iframe 里, 静音参数只能重新加载时带上 */
+  if (this.view === "webrtc") this.applyView(true);
 };
 
 /* ---------- 录音 ---------- */
@@ -1108,7 +1125,9 @@ var CAM_FIELDS = [
   {k: "usb_reset", label: "掉线时自动 USB 重置", type: "bool"},
   {legend: "录音"},
   {k: "audio_device", label: "麦克风", type: "audio", wide: true,
-    hint: "选择后画面右上角会出现 🎙 录音按钮。录音与视频推流相互独立，文件保存在延时摄影目录下的 audio/ 里"},
+    hint: "选择后画面右上角会出现 🎙 录音按钮，文件保存在延时摄影目录下的 audio/ 里"},
+  {k: "audio_live", label: "直播带声音（画面右上角 🔇 打开声音）", type: "bool",
+    hint: "麦克风同一时间只能给一个程序用：开启后由推流使用，录音会自动改为从直播流里取声音。仅 H264 推流模式"},
   {k: "audio_print", label: "打印时自动录音（打印结束自动停止）", type: "bool"}
 ];
 var SRC_NAME = {webui: "网页设置", env: "环境变量", "default": "默认值"};
