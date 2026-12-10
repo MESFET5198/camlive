@@ -2,7 +2,17 @@
 
 双路 USB 摄像头 HLS/MJPEG 直播 + Klipper 打印机状态叠加 + 云台控制(支持时)。
 
-## 快速开始
+## Windows 免安装版
+
+不想装 Docker 的话, 到 [Releases](https://github.com/MESFET5198/camlive/releases) 下载 `camlive-windows-x64.zip`:
+Python、ffmpeg、mediamtx 都已包含, 解压后双击 **启动camlive.bat**, 浏览器会自动打开。
+USB 摄像头、麦克风在 设置 → 摄像头 里直接下拉选择(会列出支持的分辨率), 打印机填 IP 即可。
+详见压缩包里的「使用说明.txt」。Windows 版不支持云台/对焦等摄像头参数调节和 USB 重置。
+
+安装包由 GitHub Actions 在 Windows 上自动打包并测试(`windows/build.py`、`.github/workflows/windows.yml`),
+发布 Release 时自动附上; 每次推送代码的测试版在 Actions 页面的 Artifacts 里下载。
+
+## 快速开始(Docker)
 
 1. 加载镜像: `docker load -i camlive-generic.tar`，或自行构建:
    `docker build -t camlive:generic .`（海外加 `--build-arg BASE_IMAGE=debian:bookworm-slim`）

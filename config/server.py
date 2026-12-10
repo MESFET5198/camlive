@@ -15,12 +15,14 @@ import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import camaudio
+import camplatform as P
 import camsettings
+import run_stream
 
-# 运行时配置放在 /app/data(不纳入 git), WebUI 修改的就是这里;
-# 首次启动时从 /app/cameras.json 复制一份作为初始配置。
-DATA_DIR = os.environ.get("CAMLIVE_DATA", "/app/data")
-SEED_CAMS = "/app/cameras.json"
+# 运行时配置放在 <程序目录>/data(Docker 里是 /app/data, 不纳入 git), WebUI 修改的就是这里;
+# 首次启动时从 <程序目录>/cameras.json 复制一份作为初始配置。
+DATA_DIR = P.DATA_DIR
+SEED_CAMS = P.SEED_CAMS
 CAMS_FILE = os.path.join(DATA_DIR, "cameras.json")
 
 
@@ -29,12 +31,12 @@ def init_data_dir():
     if not os.path.exists(CAMS_FILE) and os.path.exists(SEED_CAMS):
         shutil.copyfile(SEED_CAMS, CAMS_FILE)
         print("[init] 从 %s 初始化运行配置 %s" % (SEED_CAMS, CAMS_FILE), flush=True)
-    # 子进程(run_stream.sh/cam_conf.py/mjpeg_server.py)通过环境变量找到同一份配置
+    # 子进程(run_stream.py/mjpeg_server.py)通过环境变量找到同一份配置
     os.environ["CAMLIVE_CAMS"] = CAMS_FILE
     os.environ.setdefault("CAMLIVE_SETTINGS", os.path.join(DATA_DIR, "settings.json"))
     camsettings.SETTINGS_FILE = os.environ["CAMLIVE_SETTINGS"]
-WEBROOT = "/app"
-LOGDIR = "/app/logs"
+WEBROOT = P.WEBROOT
+LOGDIR = P.LOGDIR
 
 FMT_FIELDS = ("width", "height", "fps", "bitrate")
 STREAMS = None  # StreamManager 实例, 启动时创建
@@ -44,7 +46,7 @@ LIGHT_AUTOMATION = None  # LightAutomation 实例, 启动时创建
 AUDIO = None  # camaudio.Recorder 实例, 启动时创建
 
 # 延时拍摄: 每4秒抓1帧, 合成30fps视频 => 2小时(7200s)压缩为1分钟(1800帧), 即120倍速
-TIMELAPSE_ROOT = "/timelapse"
+TIMELAPSE_ROOT = P.TIMELAPSE_ROOT
 TIMELAPSE_FPS = 30
 TIMELAPSE_INTERVAL = 4
 TIMELAPSE_HOLD = 10   # 视频结尾停在成品画面的秒数(可在设置页按摄像头修改 timelapse_hold)
@@ -337,7 +339,7 @@ class PrinterMonitor:
 
 def load_cams():
     try:
-        with open(CAMS_FILE) as f:
+        with open(CAMS_FILE, encoding="utf-8") as f:
             cams = json.load(f)
         if not isinstance(cams, list):
             return []
@@ -353,7 +355,7 @@ def save_cams(cams):
     """原子写入: 先写临时文件再 rename, 避免并发请求/断电写出半个 JSON"""
     with CAMS_LOCK:
         tmp = CAMS_FILE + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cams, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CAMS_FILE)
 
@@ -384,6 +386,10 @@ def cam_display_name(cam):
 
 
 def _probe_display_name(cam):
+    if P.is_dshow(cam.get("device")):
+        return P.dshow_name(cam["device"]) if not P.dshow_name(cam["device"]).startswith("@") else cam.get("name", cam["id"])
+    if P.WINDOWS or P.is_http(cam.get("device")):
+        return cam.get("name", cam["id"])
     try:
         out = subprocess.run(["v4l2-ctl", "-d", cam["device"], "--info"],
                              capture_output=True, text=True, timeout=10).stdout or ""
@@ -402,10 +408,6 @@ def get_cam(cid):
     return None
 
 
-def stream_pid_file(cid):
-    return "/tmp/stream-%s.pid" % cid
-
-
 def is_online(cid):
     p = os.path.join(WEBROOT, cid + ".m3u8")
     try:
@@ -421,8 +423,14 @@ def v4l2(dev, *args, check=False, timeout=15):
 
 def list_formats(dev, cam=None):
     """枚举 MJPG 支持的分辨率/帧率 -> [{width,height,fps}]; cam.max_width/max_height 限制可选"""
-    out = v4l2(dev, "--list-formats-ext").stdout or ""
     fmts, cur, res = [], None, None
+    if P.is_dshow(dev):
+        want = (cam or {}).get("input_format", "mjpeg")
+        fmts = [{"width": f["width"], "height": f["height"], "fps": f["fps"]}
+                for f in P.dshow_formats(dev) if f["codec"] == want]
+        out = ""
+    else:
+        out = v4l2(dev, "--list-formats-ext").stdout or ""
     for line in out.splitlines():
         m = re.match(r"\s*\[\d+\]:\s*'(\w+)'", line)
         if m:
@@ -453,7 +461,10 @@ def list_formats(dev, cam=None):
 
 
 def list_controls(dev):
-    """枚举全部 v4l2 控制项 -> {name: {type,value,min,max,step,inactive}}"""
+    """枚举全部 v4l2 控制项 -> {name: {type,value,min,max,step,inactive}}
+    Windows(DirectShow) 不支持这些控制项, 返回空: 页面上不显示云台/画面调节"""
+    if P.WINDOWS or P.is_dshow(dev):
+        return {}
     out = v4l2(dev, "-L").stdout or ""
     res = {}
     for line in out.splitlines():
@@ -507,6 +518,8 @@ def kill_stream(cid):
 
 def usb_reset_by_vendor(vendor, device):
     """通过 authorized 开关强制重新枚举 USB 摄像头(部分固件切换模式需要)"""
+    if P.WINDOWS:
+        return False
     for d in glob.glob("/sys/bus/usb/devices/[0-9]*"):
         try:
             if open(os.path.join(d, "idVendor")).read().strip() == vendor:
@@ -528,6 +541,8 @@ def usb_reset_by_vendor(vendor, device):
 def switch_config(cam, w, h, fps):
     STREAMS.stop_cam(cam["id"])
     time.sleep(1)
+    if P.WINDOWS or P.is_dshow(cam.get("device")):
+        return True   # DirectShow: 分辨率直接由 ffmpeg 参数指定
     if cam.get("usb_reset") and cam.get("usb_vendor"):
         usb_reset_by_vendor(cam["usb_vendor"], cam["device"])
     ok = False
@@ -554,7 +569,7 @@ def live_audio_source(cam):
 
 
 class StreamManager:
-    """统一管理每个摄像头的流进程: h264 -> run_stream.sh(HLS), mjpeg -> mjpeg_server.py"""
+    """统一管理每个摄像头的流进程: h264 -> run_stream.py(HLS), mjpeg -> mjpeg_server.py"""
 
     def __init__(self):
         self.procs = {}
@@ -578,12 +593,15 @@ class StreamManager:
         if live_audio(cam) and AUDIO is not None:
             AUDIO.release_mic(cid)   # 麦克风交给推流, 录音之后改从直播流接着录
         if cam.get("mode") == "mjpeg":
-            cmd = ["python3", "/app/mjpeg_server.py", cid,
+            cmd = [P.PYTHON, os.path.join(P.APP_DIR, "mjpeg_server.py"), cid,
                    cam["device"], str(self.mjpeg_port(cid))]
+        elif P.WINDOWS:
+            # Windows 没有 exec: 直接启动 ffmpeg, 这样停止推流时能直接结束它
+            cmd = run_stream.build(cam, WEBROOT)
         else:
-            cmd = ["bash", "/app/run_stream.sh", cid]
-        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                             stderr=logf or subprocess.DEVNULL)
+            cmd = [P.PYTHON, os.path.join(P.APP_DIR, "run_stream.py"), cid]
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=logf or subprocess.DEVNULL, **P.POPEN_FLAGS)
         self.procs[cid] = p
         return p
 
@@ -755,7 +773,7 @@ class TimelapseManager:
             snapshot_url = "tcp://127.0.0.1:%d" % STREAMS.mjpeg_port(cid)
         if snapshot_url:
             return subprocess.Popen(
-                ["python3", "/app/timelapse_snapshot.py", snapshot_url, d,
+                [P.PYTHON, os.path.join(P.APP_DIR, "timelapse_snapshot.py"), snapshot_url, d,
                  str(start_number), str(TIMELAPSE_INTERVAL)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return subprocess.Popen(self._cmd(cid, d, start_number),
@@ -1170,7 +1188,23 @@ class Handler(SimpleHTTPRequestHandler):
             self._json({"system": camsettings.public_system(), "cameras": load_cams(),
                         "devices": camsettings.list_devices(),
                         "audio_devices": camaudio.list_devices(),
+                        "platform": "windows" if P.WINDOWS else "linux",
                         "mediamtx": MEDIAMTX_STATE})
+            return
+        if path == "/api/settings/formats":
+            # 设置页选好摄像头后, 列出它支持的分辨率/帧率供选择
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            dev = (q.get("device") or [""])[0]
+            fmt = (q.get("input_format") or ["mjpeg"])[0]
+            if not camsettings.DEVICE_RE.match(dev) or P.is_http(dev) or fmt not in ("mjpeg", "h264", "yuyv422"):
+                self._json({"formats": []})
+                return
+            try:
+                fmts = list_formats(dev, {"input_format": fmt})
+            except Exception:
+                fmts = []
+            fmts.sort(key=lambda f: (-f["width"] * f["height"], -f["fps"]))
+            self._json({"formats": fmts})
             return
         if path == "/api/light/health":
             try:

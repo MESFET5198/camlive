@@ -34,7 +34,7 @@ button,select,input{font:inherit;color:inherit}
   background:var(--panel2);border:1px solid var(--line2);cursor:pointer;white-space:nowrap;font-size:13px}
 .btn:hover{border-color:#4b5563;background:#232832}
 .btn:disabled{opacity:.45;cursor:default}
-.btn.pri{background:var(--accent);border-color:var(--accent)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.pri:hover{background:var(--accent2)}
 .btn.warn{background:rgba(245,158,11,.15);border-color:rgba(245,158,11,.5);color:#fbbf24}
 .btn.danger{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.45);color:#f87171}
@@ -189,7 +189,8 @@ body.solo .cam.focus .stage{aspect-ratio:auto;height:calc(100vh - 230px);min-hei
 .fld input[type=text],.fld input[type=number],.fld input[type=password],.fld select{width:100%;height:32px;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;padding:0 9px;color:var(--text)}
 .fld input:focus,.fld select:focus{outline:none;border-color:var(--accent)}
 .fld .row{display:flex;gap:6px}
-.fld .row input{flex:1;min-width:0}
+.fld .row input,.fld .row select{flex:1;min-width:0}
+.fld > input + select,.fld > .row + input{margin-top:6px}
 .fld .hint{font-size:11px;color:var(--mute)}
 .fld.sw{display:flex;align-items:center;gap:8px;color:var(--text);font-size:13px}
 .src-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--panel2);color:var(--mute);border:1px solid var(--line);margin-left:6px}
@@ -1093,8 +1094,8 @@ var Light = {
 var CAM_FIELDS = [
   {legend: "基本"},
   {k: "name", label: "显示名称", type: "text"},
-  {k: "device", label: "设备", type: "device", wide: true,
-    hint: "本机摄像头填 /dev/videoX；打印机自带的网络摄像头填 http://IP:8080/webcam/?action=stream"},
+  {k: "device", label: "摄像头", type: "device", wide: true,
+    hint: "下拉选择这台电脑上的 USB 摄像头；打印机自带的网络摄像头选「网络摄像头」，填 http://打印机IP/webcam/?action=stream"},
   {k: "auto_name", label: "名称跟随设备型号", type: "bool"},
   {legend: "画面与推流"},
   {k: "mode", label: "模式", type: "select", opts: [["h264", "H.264 (HLS/WebRTC)"], ["mjpeg", "MJPEG 低延迟"]]},
@@ -1121,8 +1122,8 @@ var CAM_FIELDS = [
   {k: "sharpen_until_next_print", label: "下次打印时自动关闭锐化", type: "bool"},
   {k: "max_width", label: "可选分辨率上限 宽", type: "number", ph: "不限"},
   {k: "max_height", label: "可选分辨率上限 高", type: "number", ph: "不限"},
-  {k: "usb_vendor", label: "USB vendor (掉线重置用)", type: "text", ph: "如 2e1a"},
-  {k: "usb_reset", label: "掉线时自动 USB 重置", type: "bool"},
+  {k: "usb_vendor", label: "USB vendor (掉线重置用)", type: "text", ph: "如 2e1a", linux: true},
+  {k: "usb_reset", label: "掉线时自动 USB 重置", type: "bool", linux: true},
   {legend: "录音"},
   {k: "audio_device", label: "麦克风", type: "audio", wide: true,
     hint: "选择后画面右上角会出现 🎙 录音按钮，文件保存在延时摄影目录下的 audio/ 里"},
@@ -1168,13 +1169,11 @@ var Settings = {
     body.innerHTML = "";
     if (!this.data) return;
     if (this.tab === "sys") return this.renderSystem(body);
-    var dl = el("datalist", {id: "devList"});
-    this.data.devices.forEach(function (d) { dl.appendChild(el("option", {value: d.path, label: d.name})); });
-    body.appendChild(dl);
     this.data.cameras.forEach(function (c) { body.appendChild(self.camCard(c, false)); });
     var add = el("button", {class: "btn"}, "＋ 添加摄像头");
     add.onclick = function () {
-      var card = self.camCard({mode: "h264", width: 1280, height: 720, fps: 25, bitrate: "4M"}, true);
+      var card = self.camCard({mode: "h264", width: 1280, height: 720, fps: 25, bitrate: "4M",
+        webrtc: self.data.platform === "windows"}, true);
       body.insertBefore(card, add); card.open = true; add.hidden = true;
       $("input", card).focus();
     };
@@ -1200,6 +1199,7 @@ var Settings = {
     }
     CAM_FIELDS.forEach(function (f) {
       if (f.legend) { fs = el("fieldset"); fs.appendChild(el("legend", null, esc(f.legend))); form.appendChild(fs); return; }
+      if (f.linux && self.data.platform === "windows") return;
       var v = cam[f.k];
       if (f.k === "rotate") v = String(v || 0);
       fs.appendChild(self.field(f, v, inputs));
@@ -1259,8 +1259,9 @@ var Settings = {
         input = el("input", {type: f.type === "number" ? "number" : "text"});
         if (f.ph) input.placeholder = f.ph;
         input.value = v == null || (f.type === "number" && !v && /^max_/.test(f.k)) ? "" : v;
-        if (f.type === "device") input.setAttribute("list", "devList");
-        if (f.type === "audio") {
+        if (f.type === "device") {
+          Settings.deviceField(w, input, v, inputs);
+        } else if (f.type === "audio") {
           input = el("select");
           var devs = (Settings.data.audio_devices || []);
           input.appendChild(el("option", {value: ""}, "不录音"));
@@ -1274,7 +1275,8 @@ var Settings = {
           w.appendChild(arow); w.appendChild(ares);
           if (!devs.length) {
             ares.className = "test-res err";
-            ares.textContent = "容器里没有检测到麦克风。确认 USB 麦克风已插好，并用新版 compose.yml 重建容器（需要映射 /dev/snd）。";
+            ares.textContent = Settings.data.platform === "windows" ? "没有检测到麦克风。确认麦克风已插好，并在 Windows「设置 → 隐私 → 麦克风」里允许桌面应用使用麦克风。"
+              : "容器里没有检测到麦克风。确认 USB 麦克风已插好，并用新版 compose.yml 重建容器（需要映射 /dev/snd）。";
           }
           tbtn.onclick = function (e) {
             e.preventDefault();
@@ -1316,6 +1318,69 @@ var Settings = {
     if (f.hint) w.appendChild(el("span", {class: "hint"}, esc(f.hint)));
     inputs[f.k] = input;
     return w;
+  },
+
+  /* ---------- 摄像头选择: 下拉选本机摄像头 / 网络摄像头手动填地址, 再从支持的分辨率里选 ---------- */
+  deviceField: function (w, input, v, inputs) {
+    var self = this, NET = "__net__";
+    var sel = el("select"), refresh = el("button", {class: "btn", type: "button", title: "重新检测摄像头"}, "↻ 刷新");
+    var row = el("div", {class: "row"}), fmtSel = el("select", {hidden: ""}), note = el("span", {class: "test-res"});
+    row.appendChild(sel); row.appendChild(refresh);
+    w.appendChild(row); w.appendChild(input); w.appendChild(fmtSel); w.appendChild(note);
+    input.placeholder = "http://192.168.1.50/webcam/?action=stream";
+    function fill(devs) {
+      sel.innerHTML = "";
+      sel.appendChild(el("option", {value: ""}, devs.length ? "— 选择摄像头 —" : "— 没有检测到摄像头 —"));
+      devs.forEach(function (d) { sel.appendChild(el("option", {value: d.path}, esc(d.name))); });
+      var cur = input.value.trim();
+      if (cur && !/^https?:/.test(cur) && !devs.some(function (d) { return d.path === cur; }))
+        sel.appendChild(el("option", {value: cur}, esc(cur + "（当前设置，未检测到）")));
+      sel.appendChild(el("option", {value: NET}, "网络摄像头（填写地址）…"));
+      sel.value = !cur ? "" : /^https?:/.test(cur) ? NET : cur;
+      sync(false);
+    }
+    function sync(fromUser) {
+      var net = sel.value === NET;
+      input.hidden = !net;
+      if (net) { if (fromUser && !/^https?:/.test(input.value)) { input.value = "http://"; input.focus(); } }
+      else input.value = sel.value;
+      loadFormats();
+    }
+    function loadFormats() {
+      fmtSel.hidden = true; note.textContent = "";
+      var dev = sel.value;
+      if (!dev || dev === NET) return;
+      var fmt = inputs.input_format ? inputs.input_format.value : "mjpeg";
+      note.className = "test-res"; note.textContent = "读取摄像头支持的分辨率…";
+      api("api/settings/formats?device=" + encodeURIComponent(dev) + "&input_format=" + encodeURIComponent(fmt))
+        .then(function (r) {
+          if (sel.value !== dev) return;
+          note.textContent = "";
+          if (!r.formats.length) { note.textContent = "没读到分辨率列表，请手动填写下面的宽/高/帧率"; return; }
+          fmtSel.innerHTML = "";
+          fmtSel.appendChild(el("option", {value: ""}, "从摄像头支持的分辨率中选择（" + r.formats.length + " 种）"));
+          r.formats.forEach(function (f, i) {
+            fmtSel.appendChild(el("option", {value: String(i)}, f.width + " × " + f.height + " @ " + f.fps + "fps"));
+          });
+          fmtSel.hidden = false;
+          fmtSel.onchange = function () {
+            var f = r.formats[+fmtSel.value];
+            if (!f) return;
+            ["width", "height", "fps"].forEach(function (k) { if (inputs[k]) inputs[k].value = f[k]; });
+          };
+        }).catch(function () { note.textContent = ""; });
+    }
+    sel.onchange = function () { sync(true); };
+    refresh.onclick = function (e) {
+      e.preventDefault(); refresh.disabled = true;
+      api("api/settings").then(function (d) { self.data.devices = d.devices; self.data.audio_devices = d.audio_devices; fill(d.devices); })
+        .finally(function () { refresh.disabled = false; });
+    };
+    input.value = v || "";
+    fill(this.data.devices || []);
+    setTimeout(function () {
+      if (inputs.input_format) inputs.input_format.addEventListener("change", loadFormats);
+    });
   },
 
   /* ---------- 系统设置 ---------- */

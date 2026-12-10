@@ -1,0 +1,55 @@
+# 打包 camlive Windows 免安装版(自带 Python / ffmpeg / mediamtx), 并在 Windows 上跑冒烟测试。
+# - 推送代码: 打包 + 测试, 安装包在本次运行的 Artifacts 里下载
+# - 发布 Release: 打包 + 测试后, 自动把 camlive-windows-x64.zip 上传到这个 Release
+name: Windows 版
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["config/**", "windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["config/**", "windows/**", ".github/workflows/windows.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 缓存下载的依赖
+        uses: actions/cache@v4
+        with:
+          path: .cache/windows
+          key: windows-deps-${{ hashFiles('windows/build.py') }}
+
+      - name: 打包
+        env:
+          CAMLIVE_VERSION: ${{ github.event.release.tag_name || github.sha }}
+        run: python windows/build.py dist
+
+      - name: 冒烟测试
+        run: python windows/smoke_test.py dist/camlive
+
+      - name: 上传安装包(Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: camlive-windows-x64
+          path: dist/camlive-windows-x64.zip
+          retention-days: 30
+
+      - name: 上传到 Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/camlive-windows-x64.zip --clobber --repo "${{ github.repository }}"

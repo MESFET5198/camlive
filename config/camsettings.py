@@ -3,17 +3,17 @@
 优先级: WebUI 保存的 settings.json > 环境变量(.env / compose) > 内置默认值。
 settings.json 与 cameras.json 一样位于 /app, 不会被静态文件服务对外提供。
 """
-import glob
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
-import subprocess
 import threading
 
-SETTINGS_FILE = os.environ.get("CAMLIVE_SETTINGS", "/app/settings.json")
+import camplatform
+
+SETTINGS_FILE = os.environ.get("CAMLIVE_SETTINGS", os.path.join(camplatform.DATA_DIR, "settings.json"))
 _LOCK = threading.Lock()
 _CACHE = {"mtime": None, "data": {}}
 
@@ -36,7 +36,7 @@ def load():
     with _LOCK:
         if _CACHE["mtime"] != mt:
             try:
-                with open(SETTINGS_FILE) as f:
+                with open(SETTINGS_FILE, encoding="utf-8") as f:
                     d = json.load(f)
                 _CACHE["data"] = d if isinstance(d, dict) else {}
             except (OSError, ValueError):
@@ -48,7 +48,7 @@ def load():
 def save(data):
     with _LOCK:
         tmp = SETTINGS_FILE + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.chmod(tmp, 0o600)
         os.replace(tmp, SETTINGS_FILE)
@@ -158,7 +158,7 @@ def update_system(req):
 
 # ---------------------------------------------------------------- 摄像头配置
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,31}$")
-DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|https?://[^\s\"'<>`]+)$")
+DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|https?://[^\s\"'<>`]+|dshow:[^\"\x00-\x1f]{1,200})$")
 RATE_RE = re.compile(r"^\d{1,5}[KM]$")
 CB_RE = re.compile(r"^[a-z]{2}=-?\d+(?:\.\d+)?(?::[a-z]{2}=-?\d+(?:\.\d+)?)*$")
 
@@ -187,7 +187,7 @@ def clean_camera(req, base=None):
         elif k == "device":
             v = str(v or "").strip()
             if not DEVICE_RE.match(v):
-                return None, "设备必须是 /dev/... 或 http(s):// 地址"
+                return None, "设备必须是 /dev/...、dshow:<摄像头名称> 或 http(s):// 地址"
             cam[k] = v
         elif k == "printer":
             v = str(v or "").strip().rstrip("/")
@@ -210,8 +210,8 @@ def clean_camera(req, base=None):
             cam[k] = v
         elif k == "audio_device":
             v = str(v or "").strip()
-            if v and not re.fullmatch(r"[A-Za-z0-9:=,_.\-]{1,80}", v):
-                return None, "麦克风设备名格式不正确, 例如 plughw:CARD=Camera,DEV=0"
+            if v and not camplatform.valid_audio_device(v):
+                return None, "麦克风设备名格式不正确, 例如 plughw:CARD=Camera,DEV=0 或 dshow:<麦克风名称>"
             cam[k] = v
         elif k == "usb_vendor":
             v = str(v or "").strip().lower()
@@ -256,32 +256,15 @@ def clean_camera(req, base=None):
     cam.setdefault("fps", 25)
     cam.setdefault("bitrate", "4M")
     if not cam.get("name"):
-        cam["name"] = (base or {}).get("id") or "Camera"
+        dev = cam.get("device", "")
+        if camplatform.is_dshow(dev) and not camplatform.dshow_name(dev).startswith("@"):
+            cam["name"] = camplatform.dshow_name(dev)[:64]   # Windows: 默认用摄像头名称
+        else:
+            cam["name"] = (base or {}).get("id") or "Camera"
     return cam, None
 
 
 def list_devices():
-    """枚举本机视频设备: [{path, name, stable}], by-id 路径重启后不会变"""
-    out, seen = [], set()
-    try:
-        txt = subprocess.run(["v4l2-ctl", "--list-devices"], capture_output=True,
-                             text=True, timeout=5).stdout or ""
-    except Exception:
-        txt = ""
-    name = None
-    for line in txt.splitlines():
-        if line and not line.startswith(("\t", " ")):
-            name = line.rstrip(":").strip()
-        elif line.strip().startswith("/dev/video"):
-            p = line.strip()
-            out.append({"path": p, "name": name or p, "stable": False})
-            seen.add(p)
-    for p in sorted(glob.glob("/dev/video*")):
-        if p not in seen:
-            out.append({"path": p, "name": p, "stable": False})
-    names = {d["path"]: d["name"] for d in out}
-    for p in sorted(glob.glob("/dev/v4l/by-id/*")):
-        target = os.path.realpath(p)
-        out.append({"path": p, "name": "%s → %s" % (names.get(target, os.path.basename(p)), target),
-                    "stable": True})
-    return out
+    """枚举本机视频设备: [{path, name, stable}]
+    Linux: /dev/videoN 和 /dev/v4l/by-id/*(重启后不会变); Windows: DirectShow 摄像头"""
+    return camplatform.list_video_devices()

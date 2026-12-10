@@ -14,51 +14,24 @@ import tempfile
 import threading
 import time
 
+import camplatform
+
 AUDIO_BITRATE = "96k"           # 单声道 96kbps MP3 ≈ 43MB/小时
 MAX_SECONDS = 24 * 3600         # 单个文件最长 24 小时, 防止忘记停止占满磁盘
-DEVICE_RE = re.compile(r"^[A-Za-z0-9:=,_.\-]{1,80}$")
+DEVICE_RE = re.compile(r"^(?:[A-Za-z0-9:=,_.\-]{1,80}|dshow:[^\"\x00-\x1f]{1,200})$")
 FILE_RE = re.compile(r"^[\w.\-]{1,120}\.mp3$")
 
 
 def list_devices():
-    """枚举 ALSA 录音设备 -> [{device, name}]
+    """枚举录音设备 -> [{device, name}]
 
-    用 plughw:CARD=<名称>,DEV=<n> 而不是 hw:1,0: 按声卡名称定位, 重启或插拔后编号变化也不受影响;
-    plughw 会自动做采样率/格式转换, 兼容只支持 48kHz 等固定格式的 USB 麦克风。"""
-    out = []
-    try:
-        with open("/proc/asound/pcm") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return out
-    for line in lines:
-        # 例: "01-00: USB Audio : USB Audio : capture 1"
-        m = re.match(r"^(\d+)-(\d+):\s*([^:]*):\s*([^:]*):(.*)$", line)
-        if not m or "capture" not in m.group(5):
-            continue
-        card, dev = int(m.group(1)), int(m.group(2))
-        try:
-            with open("/proc/asound/card%d/id" % card) as f:
-                cid = f.read().strip()
-        except OSError:
-            cid = str(card)
-        long_name = cid
-        try:
-            with open("/proc/asound/cards") as f:
-                for l in f:
-                    mm = re.match(r"^\s*%d\s+\[[^\]]*\]:\s*(.+)$" % card, l)
-                    if mm:
-                        long_name = mm.group(1).strip()
-                        break
-        except OSError:
-            pass
-        out.append({"device": "plughw:CARD=%s,DEV=%d" % (cid, dev),
-                    "name": "%s (声卡 %d, 设备 %d)" % (long_name, card, dev)})
-    return out
+    Linux 用 plughw:CARD=<名称>,DEV=<n> 而不是 hw:1,0: 按声卡名称定位, 重启或插拔后编号变化也不受影响;
+    plughw 会自动做采样率/格式转换。Windows 用 DirectShow 设备名(dshow:<名称>)。"""
+    return camplatform.list_audio_devices()
 
 
 def input_args(device):
-    return ["-f", "alsa", "-thread_queue_size", "1024", "-i", device]
+    return camplatform.audio_input_args(device)
 
 
 def ffmpeg_cmd(device, out_path, seconds=MAX_SECONDS):
@@ -102,8 +75,9 @@ def friendly_error(stderr):
         return "麦克风正被占用(可能正在录音或直播声音)"
     if "matches no streams" in low:
         return "直播流里没有声音(推流时麦克风打不开? 查看摄像头日志)"
-    if "no such file" in low or "no such device" in low or "cannot open audio device" in low:
-        return "找不到这个麦克风, 检查设备是否插好、容器是否映射了 /dev/snd"
+    if ("no such file" in low or "no such device" in low or "cannot open audio device" in low
+            or "could not find audio" in low):
+        return "找不到这个麦克风, 检查设备是否插好" + ("" if camplatform.WINDOWS else "、容器是否映射了 /dev/snd")
     return s.splitlines()[-1][:200] if s else ""
 
 

@@ -1,0 +1,211 @@
+"""camlive 平台相关的部分: 路径、摄像头/麦克风枚举、ffmpeg 输入参数。
+
+Linux(Docker): 摄像头用 v4l2(/dev/videoN), 麦克风用 ALSA(plughw:CARD=..)
+Windows:       摄像头和麦克风都用 DirectShow, 配置里写成 "dshow:<设备名>"
+
+路径都可以用环境变量覆盖; 默认值保持 Docker 版原来的布局(/app、/timelapse)。
+"""
+import os
+import re
+import subprocess
+import sys
+
+WINDOWS = os.name == "nt"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PYTHON = sys.executable or "python3"
+
+WEBROOT = os.environ.get("CAMLIVE_WEBROOT", APP_DIR)
+DATA_DIR = os.environ.get("CAMLIVE_DATA", os.path.join(APP_DIR, "data"))
+LOGDIR = os.environ.get("CAMLIVE_LOGS", os.path.join(APP_DIR, "logs"))
+TIMELAPSE_ROOT = os.environ.get(
+    "CAMLIVE_TIMELAPSE",
+    os.path.join(os.path.dirname(APP_DIR), "timelapse") if WINDOWS else "/timelapse")
+SEED_CAMS = os.path.join(APP_DIR, "cameras.json")
+
+DSHOW = "dshow:"
+# Windows 设备名里常见空格、括号、中文; 只排除引号和控制字符
+DSHOW_NAME_RE = re.compile(r'^[^"\x00-\x1f]{1,200}$')
+
+# 子进程不弹黑色控制台窗口
+POPEN_FLAGS = {"creationflags": 0x08000000} if WINDOWS else {}  # CREATE_NO_WINDOW
+
+
+def is_dshow(dev):
+    return str(dev or "").startswith(DSHOW)
+
+
+def is_http(dev):
+    return str(dev or "").startswith(("http://", "https://"))
+
+
+def ffpath(p):
+    """ffmpeg tee 的输出文件名会按反斜杠转义, Windows 路径统一改成正斜杠"""
+    return p.replace("\\", "/") if WINDOWS else p
+
+
+def run(cmd, timeout=10):
+    """运行命令, 返回 (stdout+stderr 文本); 失败返回空串"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, **POPEN_FLAGS)
+        return (r.stdout + r.stderr).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+# ---------------- DirectShow(Windows) ----------------
+
+def dshow_devices():
+    """ffmpeg -list_devices -> {"video": [(名称, 备用名)], "audio": [...]}"""
+    out = run(["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+    res = {"video": [], "audio": []}
+    last = None
+    for line in out.splitlines():
+        m = re.search(r'\]\s+"(.+)"\s+\((video|audio|none)\)\s*$', line)
+        if m:
+            last = [m.group(1), None]
+            if m.group(2) in res:
+                res[m.group(2)].append(last)
+            continue
+        # 老版本 ffmpeg: 先打印 "DirectShow video devices" 标题, 设备行没有 (video) 后缀
+        m = re.search(r'Alternative name\s+"(.+)"', line)
+        if m and last is not None:
+            last[1] = m.group(1)
+            continue
+        m = re.search(r"DirectShow (video|audio) devices", line)
+        if m:
+            res["_section"] = m.group(1)
+            continue
+        m = re.search(r'\]\s+"(.+)"\s*$', line)
+        if m and res.get("_section") in ("video", "audio"):
+            last = [m.group(1), None]
+            res[res["_section"]].append(last)
+    res.pop("_section", None)
+    return res
+
+
+def _dshow_choices(items):
+    """同名设备(两个一样的 USB 摄像头)用备用名区分"""
+    names = [n for n, _ in items]
+    out = []
+    for i, (name, alt) in enumerate(items):
+        dup = names.count(name) > 1
+        key = alt if dup and alt else name
+        label = name + (" #%d" % (names[:i + 1].count(name)) if dup else "")
+        out.append({"path": DSHOW + key, "name": label, "stable": True})
+    return out
+
+
+def dshow_name(dev):
+    return str(dev)[len(DSHOW):]
+
+
+def dshow_formats(dev):
+    """-list_options -> [{width,height,fps,codec}]"""
+    out = run(["ffmpeg", "-hide_banner", "-f", "dshow", "-list_options", "true",
+               "-i", "video=" + dshow_name(dev)], timeout=15)
+    fmts = []
+    for line in out.splitlines():
+        m = re.search(r"(vcodec|pixel_format)=(\w+)\s+min s=(\d+)x(\d+) fps=([\d.]+)\s+max s=(\d+)x(\d+) fps=([\d.]+)", line)
+        if not m:
+            continue
+        codec = m.group(2) if m.group(1) == "vcodec" else "yuyv422" if m.group(2) in ("yuyv422", "yuv422p") else m.group(2)
+        w, h = int(m.group(6)), int(m.group(7))
+        fps = int(float(m.group(8)) + 0.5)
+        fmts.append({"width": w, "height": h, "fps": fps, "codec": codec})
+    return fmts
+
+
+# ---------------- 枚举 ----------------
+
+def list_video_devices():
+    """[{path, name, stable}]"""
+    if WINDOWS:
+        return _dshow_choices(dshow_devices()["video"])
+    import glob
+    out, seen = [], set()
+    txt = run(["v4l2-ctl", "--list-devices"], timeout=5)
+    name = None
+    for line in txt.splitlines():
+        if line and not line.startswith(("\t", " ")):
+            name = line.rstrip(":").strip()
+        elif line.strip().startswith("/dev/video"):
+            p = line.strip()
+            out.append({"path": p, "name": name or p, "stable": False})
+            seen.add(p)
+    for p in sorted(glob.glob("/dev/video*")):
+        if p not in seen:
+            out.append({"path": p, "name": p, "stable": False})
+    names = {d["path"]: d["name"] for d in out}
+    for p in sorted(glob.glob("/dev/v4l/by-id/*")):
+        target = os.path.realpath(p)
+        out.append({"path": p, "name": "%s → %s" % (names.get(target, os.path.basename(p)), target),
+                    "stable": True})
+    return out
+
+
+def list_audio_devices():
+    """[{device, name}]"""
+    if WINDOWS:
+        return [{"device": d["path"], "name": d["name"]} for d in _dshow_choices(dshow_devices()["audio"])]
+    out = []
+    try:
+        with open("/proc/asound/pcm") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        # 例: "01-00: USB Audio : USB Audio : capture 1"
+        m = re.match(r"^(\d+)-(\d+):\s*([^:]*):\s*([^:]*):(.*)$", line)
+        if not m or "capture" not in m.group(5):
+            continue
+        card, dev = int(m.group(1)), int(m.group(2))
+        try:
+            with open("/proc/asound/card%d/id" % card) as f:
+                cid = f.read().strip()
+        except OSError:
+            cid = str(card)
+        long_name = cid
+        try:
+            with open("/proc/asound/cards") as f:
+                for l in f:
+                    mm = re.match(r"^\s*%d\s+\[[^\]]*\]:\s*(.+)$" % card, l)
+                    if mm:
+                        long_name = mm.group(1).strip()
+                        break
+        except OSError:
+            pass
+        out.append({"device": "plughw:CARD=%s,DEV=%d" % (cid, dev),
+                    "name": "%s (声卡 %d, 设备 %d)" % (long_name, card, dev)})
+    return out
+
+
+# ---------------- ffmpeg 输入参数 ----------------
+
+def video_input_args(cam):
+    """摄像头 -> ffmpeg 输入参数(不含 http 网络摄像头)"""
+    dev = cam.get("device", "/dev/video0")
+    w, h, fps = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
+    fmt = cam.get("input_format", "mjpeg")
+    if is_dshow(dev):
+        a = ["-f", "dshow", "-thread_queue_size", "512", "-rtbufsize", "256M",
+             "-video_size", "%dx%d" % (w, h), "-framerate", str(fps)]
+        if fmt in ("mjpeg", "h264"):
+            a += ["-vcodec", fmt]
+        elif fmt:
+            a += ["-pixel_format", fmt]
+        return a + ["-i", "video=" + dshow_name(dev)]
+    return ["-f", "v4l2", "-thread_queue_size", "512", "-input_format", fmt,
+            "-video_size", "%dx%d" % (w, h), "-framerate", str(fps), "-i", dev]
+
+
+def audio_input_args(device):
+    if is_dshow(device):
+        return ["-f", "dshow", "-thread_queue_size", "1024", "-audio_buffer_size", "50",
+                "-i", "audio=" + dshow_name(device)]
+    return ["-f", "alsa", "-thread_queue_size", "1024", "-i", device]
+
+
+def valid_audio_device(v):
+    if is_dshow(v):
+        return bool(DSHOW_NAME_RE.match(dshow_name(v)))
+    return bool(re.fullmatch(r"[A-Za-z0-9:=,_.\-]{1,80}", v or ""))
