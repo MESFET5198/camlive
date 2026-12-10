@@ -47,6 +47,8 @@ AUDIO = None  # camaudio.Recorder 实例, 启动时创建
 TIMELAPSE_ROOT = "/timelapse"
 TIMELAPSE_FPS = 30
 TIMELAPSE_INTERVAL = 4
+TIMELAPSE_HOLD = 10   # 视频结尾停在成品画面的秒数(可在设置页按摄像头修改 timelapse_hold)
+ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
 LIGHT_MAX_BRIGHTNESS = 191  # 75% of 255; enforced by camlive before forwarding
 
 # 访问密码、WebRTC 地址、补光灯地址、局域网 IP 等系统设置见 camsettings.py:
@@ -765,7 +767,9 @@ class TimelapseManager:
             return
         self.active[cid] = {"proc": p, "dir": d, "started": started,
                             "filename": cam.get("_tl_filename", ""),
-                            "spawned": time.time()}
+                            "spawned": time.time(),
+                            # 网络摄像头的原始快照没有经过 rotate, 合成时再旋转
+                            "raw_rotate": self._raw_rotate(cam)}
         print("[timelapse] %s 打印机开始打印, 开始延时拍摄 -> %s" % (cid, d), flush=True)
 
     def resume(self, cam):
@@ -793,10 +797,61 @@ class TimelapseManager:
                 return False
             self.active[cid] = {"proc": p, "dir": d, "started": started,
                                 "filename": cam.get("_tl_filename", ""),
-                            "spawned": time.time()}
+                            "spawned": time.time(),
+                            # 网络摄像头的原始快照没有经过 rotate, 合成时再旋转
+                            "raw_rotate": self._raw_rotate(cam)}
             print("[timelapse] %s 恢复续拍 %s (已有%d帧, 从%d继续)" % (cid, d, n, n + 1), flush=True)
             return True
         return False
+
+    @staticmethod
+    def _raw_rotate(cam):
+        if str(cam.get("device", "")).startswith(("http://", "https://")):
+            return int(cam.get("rotate", 0) or 0) % 360
+        return 0
+
+    def _grab_final_frame(self, cid, d):
+        """打印结束后补抓一帧: Klipper 报告完成时结束 G-code 已执行, 喷头已归位, 能看清成品。
+        失败不影响合成(仍会停在最后一张抓到的帧上)。"""
+        cam = get_cam(cid)
+        if not cam:
+            return False
+        nums = [int(m.group(1)) for f in glob.glob(os.path.join(d, "frame_*.jpg"))
+                for m in [re.search(r"frame_(\d+)\.jpg$", f)] if m]
+        out = os.path.join(d, "frame_%06d.jpg" % (max(nums, default=0) + 1))
+        device = str(cam.get("device", ""))
+        data = b""
+        try:
+            if device.startswith(("http://", "https://")) and "action=stream" in device:
+                with urllib.request.urlopen(device.replace("action=stream", "action=snapshot"), timeout=10) as r:
+                    data = r.read()
+            elif device.startswith(("http://", "https://")):
+                data = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                                       "-f", "mpjpeg", "-i", device, "-frames:v", "1",
+                                       "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1"],
+                                      capture_output=True, timeout=20).stdout
+            elif cam.get("mode") == "mjpeg":
+                with socket.create_connection(("127.0.0.1", STREAMS.mjpeg_port(cid)), timeout=10) as s:
+                    s.sendall(b"SNAP\n")
+                    while True:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+            else:
+                data = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                                       "-live_start_index", "-1", "-i", os.path.join(WEBROOT, cid + ".m3u8"),
+                                       "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2",
+                                       "pipe:1"], capture_output=True, timeout=30).stdout
+        except Exception as e:
+            print("[timelapse] %s 补抓成品帧失败: %s" % (cid, e), flush=True)
+            return False
+        if data[:2] != b"\xff\xd8":
+            print("[timelapse] %s 补抓成品帧失败: 没有拿到图像" % cid, flush=True)
+            return False
+        with open(out, "wb") as f:
+            f.write(data)
+        return True
 
     def stop(self, cam):
         cid = cam["id"]
@@ -816,6 +871,8 @@ class TimelapseManager:
     def _assemble(self, cam, a):
         cid = cam["id"]
         d = a["dir"]
+        if self._grab_final_frame(cid, d):
+            print("[timelapse] %s 已补抓成品帧" % cid, flush=True)
         try:
             frames = sorted(glob.glob(os.path.join(d, "frame_*.jpg")))
         except Exception as e:
@@ -830,18 +887,28 @@ class TimelapseManager:
         if fname:
             name += "_" + fname.strip("_")
         out = os.path.join(TIMELAPSE_ROOT, cid, name + ".mp4")
+        cur = get_cam(cid) or cam
+        hold = cur.get("timelapse_hold")
+        hold = TIMELAPSE_HOLD if hold is None else max(0, min(60, int(hold)))
+        vf = []
+        if a.get("raw_rotate") in ROTATE_FILTERS:
+            vf.append(ROTATE_FILTERS[a["raw_rotate"]])
+        if hold:
+            # 结尾定格: 复制最后一帧(成品)停留 hold 秒, 方便看清打印结果
+            vf.append("tpad=stop_mode=clone:stop_duration=%d" % hold)
         try:
             r = subprocess.run(
                 ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                  "-framerate", str(TIMELAPSE_FPS),
                  "-pattern_type", "sequence", "-start_number", "1",
-                 "-i", os.path.join(d, "frame_%06d.jpg"),
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                 "-i", os.path.join(d, "frame_%06d.jpg")] +
+                (["-vf", ",".join(vf)] if vf else []) +
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                  "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                  out], timeout=1800)
             if r.returncode == 0:
-                print("[timelapse] %s 完成: %s (%d帧, %.1fs视频)" %
-                      (cid, out, len(frames), len(frames) / TIMELAPSE_FPS), flush=True)
+                print("[timelapse] %s 完成: %s (%d帧, %.1fs视频, 结尾定格%ds)" %
+                      (cid, out, len(frames), len(frames) / TIMELAPSE_FPS + hold, hold), flush=True)
             else:
                 print("[timelapse] %s 合成失败 rc=%d" % (cid, r.returncode), flush=True)
         except Exception as e:

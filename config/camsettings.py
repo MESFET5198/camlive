@@ -164,7 +164,7 @@ CB_RE = re.compile(r"^[a-z]{2}=-?\d+(?:\.\d+)?(?::[a-z]{2}=-?\d+(?:\.\d+)?)*$")
 
 BOOL_FIELDS = ("audio_print", "auto_name", "webrtc", "timelapse", "light_auto", "sleep", "sleep_no_viewer",
                "sharpen", "sharpen_until_next_print", "usb_reset")
-INT_FIELDS = {"width": (160, 7680), "height": (120, 4320), "fps": (1, 120),
+INT_FIELDS = {"timelapse_hold": (0, 60), "width": (160, 7680), "height": (120, 4320), "fps": (1, 120),
               "max_width": (0, 7680), "max_height": (0, 4320)}
 ENUM_FIELDS = {"mode": ("h264", "mjpeg"), "input_format": ("mjpeg", "h264", "yuyv422"),
                "rotate": (0, 90, 180, 270), "printer_light": ("", "phrozen_arco")}
@@ -222,6 +222,9 @@ def clean_camera(req, base=None):
             cam[k] = bool(v)
         elif k in INT_FIELDS:
             lo, hi = INT_FIELDS[k]
+            if v is None or v == "":
+                cam.pop(k, None)   # 留空 = 使用默认值
+                continue
             try:
                 v = int(v or 0)
             except (TypeError, ValueError):

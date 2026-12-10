@@ -29,6 +29,7 @@
 | rotate | 画面旋转 0/90/180/270, H.264 和 MJPEG 模式都生效 |
 | colorbalance / sharpen | ffmpeg 软件颜色平衡 / 锐化 |
 | timelapse | true=打印时自动延时拍摄, 结束后合成 mp4 到 /timelapse |
+| timelapse_hold | 延时视频结尾定格在成品画面的秒数, 默认 10, 0 = 不停留(打印结束时会再补抓一张成品帧) |
 | light_auto | true=打印/暂停时自动开补光灯, 多台打印机任一在打印即保持开灯 |
 | sleep / sleep_no_viewer | 打印完成且无人观看 / 无人观看时停止推流 |
 | width/height/fps/bitrate | 默认规格 |

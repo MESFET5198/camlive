@@ -1093,6 +1093,8 @@ var CAM_FIELDS = [
     hint: "填 IP 即可，端口默认 7125；留空表示这个摄像头不关联打印机"},
   {k: "printer_light", label: "打印机舱灯", type: "select", opts: [["", "无"], ["phrozen_arco", "Phrozen ARCO 原厂舱灯"]]},
   {k: "timelapse", label: "打印时自动延时摄影", type: "bool"},
+  {k: "timelapse_hold", label: "延时视频结尾停留(秒)", type: "number", ph: "10",
+    hint: "打印结束后定格在成品画面的时长，0 = 不停留"},
   {k: "light_auto", label: "打印时自动开补光灯", type: "bool"},
   {k: "sleep", label: "打印完成且无人看时休眠", type: "bool"},
   {k: "sleep_no_viewer", label: "无人观看时休眠", type: "bool"},
@@ -1195,7 +1197,7 @@ var Settings = {
       var body = {};
       Object.keys(inputs).forEach(function (k) {
         var i = inputs[k];
-        body[k] = i.type === "checkbox" ? i.checked : i.type === "number" ? (i.value === "" ? 0 : +i.value) : i.value.trim();
+        body[k] = i.type === "checkbox" ? i.checked : i.type === "number" ? (i.value === "" ? null : +i.value) : i.value.trim();
       });
       save.disabled = true;
       var req = isNew ? api("api/settings/cameras", body) : api("api/settings/cameras/" + encodeURIComponent(cam.id), body);
@@ -1237,7 +1239,7 @@ var Settings = {
       } else {
         input = el("input", {type: f.type === "number" ? "number" : "text"});
         if (f.ph) input.placeholder = f.ph;
-        input.value = v == null || (f.type === "number" && !v && f.ph) ? "" : v;
+        input.value = v == null || (f.type === "number" && !v && /^max_/.test(f.k)) ? "" : v;
         if (f.type === "device") input.setAttribute("list", "devList");
         if (f.type === "audio") {
           input = el("select");
