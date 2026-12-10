@@ -125,6 +125,14 @@ class Recorder:
         with self.lock:
             if cid in self.active:
                 return self.active[cid], None
+            # ALSA 麦克风是独占的: 多个摄像头配了同一个麦克风时, 同一时间只能有一路直接录它
+            # (Windows DirectShow 麦克风可以共享; 从直播流取声音的录音也不占麦克风)
+            if not src and not camplatform.is_dshow(device):
+                other = next((c for c, x in self.active.items() if x["source"] == device), None)
+                if other:
+                    err = "这个麦克风正在给摄像头 %s 录音, 同一个麦克风同一时间只能录一路" % other
+                    self.errors[cid], self.error_ts[cid] = err, time.time()
+                    return None, err
             d = self.audio_dir(cid)
             try:
                 os.makedirs(d, exist_ok=True)
@@ -134,7 +142,10 @@ class Recorder:
             label = re.sub(r"[^\w\-]+", "_", label or "").strip("_")[:60]
             if label:
                 name += "_" + label
-            path = os.path.join(d, name + ".mp3")
+            # 一秒内停了又开(或打印自动录音重开)时时间戳相同: 加序号, 不能覆盖已有录音
+            path, n = os.path.join(d, name + ".mp3"), 2
+            while os.path.exists(path):
+                path, n = os.path.join(d, "%s_%d.mp3" % (name, n)), n + 1
             cmd = stream_cmd(src, path) if src else ffmpeg_cmd(device, path)
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
