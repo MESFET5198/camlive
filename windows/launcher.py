@@ -89,6 +89,13 @@ def port_busy(port):
 
 
 def main():
+    # 输出被重定向到文件时(非控制台), 默认编码可能不支持中文
+    for stream in (sys.stdout, sys.stderr):
+        if stream and not stream.isatty():
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     args = sys.argv[1:]
     port = int(os.environ.get("PORT") or 8081)
     for a in args:
