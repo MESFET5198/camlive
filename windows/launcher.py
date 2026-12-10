@@ -68,14 +68,24 @@ def kill_children_with_me():
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # 必须声明参数类型: 句柄是 64 位的, 默认会按 32 位 int 传参而出错
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
         k32.GetCurrentProcess.restype = wintypes.HANDLE
         job = k32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError("CreateJobObject 失败 (%d)" % ctypes.get_last_error())
         info = EXTENDED()
         info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info))
-        if not k32.AssignProcessToJobObject(wintypes.HANDLE(job), k32.GetCurrentProcess()):
-            return None
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError("SetInformationJobObject 失败 (%d)" % ctypes.get_last_error())
+        if not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+            raise OSError("AssignProcessToJobObject 失败 (%d)" % ctypes.get_last_error())
+        print("[启动器] 子进程会随启动器一起退出", flush=True)
         return job
     except Exception as e:
         print("[提示] 无法设置子进程自动清理: %s" % e)

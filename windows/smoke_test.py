@@ -153,10 +153,10 @@ def main():
         assert any(c["id"] == "h264" and c["online"] for c in cams)
         ok = True
     finally:
+        log.flush()
+        print("----- launcher.log -----")
+        print(open(os.path.join(ROOT, "launcher.log"), "rb").read()[-6000:].decode("utf-8", "replace"))
         if not ok:
-            log.flush()
-            print("----- launcher.log -----")
-            print(open(os.path.join(ROOT, "launcher.log"), "rb").read()[-6000:].decode("utf-8", "replace"))
             dump_logs()
         lp.kill()   # 模拟强制结束启动器
         lp.wait()
