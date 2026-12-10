@@ -162,7 +162,7 @@ DEVICE_RE = re.compile(r"^(?:/dev/[\w/.:\-]+|https?://[^\s\"'<>`]+)$")
 RATE_RE = re.compile(r"^\d{1,5}[KM]$")
 CB_RE = re.compile(r"^[a-z]{2}=-?\d+(?:\.\d+)?(?::[a-z]{2}=-?\d+(?:\.\d+)?)*$")
 
-BOOL_FIELDS = ("auto_name", "webrtc", "timelapse", "light_auto", "sleep", "sleep_no_viewer",
+BOOL_FIELDS = ("audio_print", "auto_name", "webrtc", "timelapse", "light_auto", "sleep", "sleep_no_viewer",
                "sharpen", "sharpen_until_next_print", "usb_reset")
 INT_FIELDS = {"width": (160, 7680), "height": (120, 4320), "fps": (1, 120),
               "max_width": (0, 7680), "max_height": (0, 4320)}
@@ -207,6 +207,11 @@ def clean_camera(req, base=None):
             v = str(v or "").strip()
             if v and not CB_RE.match(v):
                 return None, "颜色平衡格式应为 rs=0.1:bs=-0.05"
+            cam[k] = v
+        elif k == "audio_device":
+            v = str(v or "").strip()
+            if v and not re.fullmatch(r"[A-Za-z0-9:=,_.\-]{1,80}", v):
+                return None, "麦克风设备名格式不正确, 例如 plughw:CARD=Camera,DEV=0"
             cam[k] = v
         elif k == "usb_vendor":
             v = str(v or "").strip().lower()

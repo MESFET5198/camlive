@@ -78,6 +78,19 @@ body.solo .grid{grid-template-columns:1fr}
 .chip.rec{color:#fca5a5;border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.1)}
 .chip.rec:before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--bad);margin-right:5px;vertical-align:1px;animation:blink 1.4s infinite}
 @keyframes blink{50%{opacity:.25}}
+.chip.mic{color:#fca5a5;border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.1)}
+.chip.mic:before{content:"🎙 ";animation:blink 1.4s infinite}
+.btn.recording{background:var(--bad);border-color:var(--bad);color:#fff}
+.rec-now{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.rec-now .big{font:600 20px var(--mono)}
+.rec-list{display:grid;gap:8px}
+.rec-item{display:grid;grid-template-columns:1fr auto;gap:6px 10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);padding:8px 10px}
+.rec-item .n{font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rec-item .m{font-size:11px;color:var(--mute)}
+.rec-item audio{grid-column:1/-1;width:100%;height:34px}
+.rec-item .acts{display:flex;gap:6px}
+a.btn{color:var(--text);text-decoration:none}
+.test-res audio{display:block;margin-top:6px;height:34px;max-width:100%}
 .cam-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 
 /* ---------- 画面 ---------- */
@@ -233,10 +246,12 @@ body.solo .cam.focus .stage{aspect-ratio:auto;height:calc(100vh - 230px);min-hei
         <span class="led"></span>
         <h2 class="name"></h2>
         <span class="chip rec" hidden>延时</span>
+        <span class="chip mic" hidden></span>
       </div>
       <span class="chip spec"></span>
       <div class="cam-actions">
         <div class="seg src" hidden><button data-src="webrtc">WebRTC</button><button data-src="hls">HLS</button></div>
+        <button class="btn icon b-mic" title="开始录音" hidden>🎙</button>
         <button class="btn icon b-set" title="设置">⚙</button>
         <button class="btn icon b-solo" title="单画面">⤢</button>
         <button class="btn icon b-fs" title="全屏">⛶</button>
@@ -470,6 +485,7 @@ function Camera(info) {
     });
   }
   this.q(".b-set").onclick = function () { self.toggleSettings(); };
+  this.q(".b-mic").onclick = function () { self.toggleRecord(); };
   this.q(".b-solo").onclick = function () { App.solo(self.id); };
   this.q(".b-fs").onclick = function () { self.fullscreen(); };
   this.q(".stage").ondblclick = function () { self.fullscreen(); };
@@ -572,8 +588,99 @@ Camera.prototype.updateStatus = function (d) {
   spec.textContent = (d.mode === "mjpeg" ? "MJPEG " : "") + d.width + "×" + d.height + " · " + d.fps + "fps" +
     (d.mode === "mjpeg" ? "" : " · " + d.bitrate);
   this.q(".chip.rec").hidden = !d.timelapse;
+  this.setRecording(d.recording || null);
+  this.q(".b-mic").hidden = !d.audio;
   this.setAspect(d.width, d.height);
   if (wasSleeping !== d.sleeping || oldMode !== d.mode || !this.view) this.applyView(true);
+};
+
+/* ---------- 录音 ---------- */
+function fmtClockDur(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+  return (h ? h + ":" + ("0" + m).slice(-2) : m) + ":" + ("0" + x).slice(-2);
+}
+function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB"; }
+Camera.prototype.setRecording = function (r) {
+  this.rec = r ? {r: r, at: Date.now()} : null;
+  var btn = this.q(".b-mic");
+  btn.classList.toggle("recording", !!r);
+  btn.title = r ? "停止录音" : "开始录音";
+  btn.textContent = r ? "■" : "🎙";
+  this.tickRecording();
+};
+Camera.prototype.recElapsed = function () {
+  return this.rec ? this.rec.r.elapsed + (Date.now() - this.rec.at) / 1000 : 0;
+};
+Camera.prototype.tickRecording = function () {
+  var chip = this.q(".chip.mic");
+  chip.hidden = !this.rec;
+  if (this.rec) chip.textContent = (this.rec.r.auto ? "打印录音 " : "录音 ") + fmtClockDur(this.recElapsed());
+  var big = this.root.querySelector(".rec-now .big");
+  if (big) big.textContent = this.rec ? fmtClockDur(this.recElapsed()) : "未在录音";
+};
+Camera.prototype.toggleRecord = function (label) {
+  var self = this, btn = this.q(".b-mic"), on = !!this.rec;
+  btn.disabled = true;
+  return api("api/cam/" + encodeURIComponent(this.id) + "/audio/" + (on ? "stop" : "start"), on ? {} : {label: label || ""})
+    .then(function (r) {
+      self.setRecording(on ? null : r.recording);
+      toast(on ? "录音已保存: " + (r.file || "") : "开始录音", "ok");
+      if (self.audioPane) self.refreshAudio();
+    })
+    .catch(function (e) { toast("录音: " + e.message, "err"); })
+    .finally(function () { btn.disabled = false; });
+};
+Camera.prototype.paneAudio = function () {
+  var self = this, pane = el("div", {class: "pane"});
+  pane.innerHTML =
+    '<div class="rec-now"><span class="big">未在录音</span>' +
+    '<input type="text" class="rec-label" placeholder="备注(可选，写进文件名)" style="height:30px;flex:1;min-width:140px;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;padding:0 8px">' +
+    '<button class="btn pri rec-toggle">● 开始录音</button></div>' +
+    '<div class="note rec-info"></div><div class="rec-list"></div>';
+  $(".rec-toggle", pane).onclick = function () { self.toggleRecord($(".rec-label", pane).value.trim()); };
+  this.audioPane = pane;
+  this.refreshAudio();
+  return pane;
+};
+Camera.prototype.refreshAudio = function () {
+  var self = this, pane = this.audioPane;
+  if (!pane) return;
+  api("api/cam/" + encodeURIComponent(this.id) + "/audio").then(function (d) {
+    self.setRecording(d.recording);
+    var t = $(".rec-toggle", pane);
+    t.textContent = d.recording ? "■ 停止录音" : "● 开始录音";
+    t.className = "btn rec-toggle " + (d.recording ? "danger armed" : "pri");
+    $(".rec-label", pane).hidden = !!d.recording;
+    $(".rec-info", pane).textContent = "麦克风: " + (d.device || "未设置") + (d.auto ? " · 打印时自动录音" : "") +
+      (d.error ? " · 上次出错: " + d.error : "") + " · 文件保存在 /timelapse/" + self.id + "/audio/";
+    var list = $(".rec-list", pane);
+    list.innerHTML = d.files.length ? "" : '<div class="note">还没有录音。</div>';
+    d.files.forEach(function (f) {
+      var url = "api/cam/" + encodeURIComponent(self.id) + "/audio/file/" + encodeURIComponent(f.name);
+      var it = el("div", {class: "rec-item"});
+      it.innerHTML = '<div style="min-width:0"><div class="n"></div><div class="m"></div></div><div class="acts"></div>';
+      $(".n", it).textContent = f.name;
+      $(".m", it).textContent = fmtClock(f.mtime) + " · " + fmtClockDur(f.duration) + " · " + fmtSize(f.size) + (f.recording ? " · 录音中" : "");
+      if (!f.recording) {
+        var a = el("audio", {controls: "", preload: "none", src: url});
+        it.appendChild(a);
+        var dl = el("a", {class: "btn", href: url + "?dl=1", download: f.name}, "下载");
+        var del = el("button", {class: "btn danger"}, "删除");
+        del.onclick = function () {
+          if (!del.classList.contains("armed")) {
+            del.classList.add("armed"); del.textContent = "确认删除";
+            setTimeout(function () { del.classList.remove("armed"); del.textContent = "删除"; }, 3000);
+            return;
+          }
+          api(url, undefined, "DELETE").then(function () { toast("已删除 " + f.name, "ok"); self.refreshAudio(); })
+            .catch(function (e) { toast("删除失败: " + e.message, "err"); });
+        };
+        $(".acts", it).appendChild(dl); $(".acts", it).appendChild(del);
+      }
+      list.appendChild(it);
+    });
+  }).catch(function (e) { $(".rec-info", pane).textContent = "读取失败: " + e.message; });
 };
 
 Camera.prototype.wake = function (manual) {
@@ -702,7 +809,7 @@ Camera.prototype.printerCmd = function (cmd, okMsg) {
 /* ---------- 设置面板 ---------- */
 Camera.prototype.toggleSettings = function () {
   var sec = this.q(".settings"), btn = this.q(".b-set"), self = this;
-  if (!sec.hidden) { sec.hidden = true; btn.classList.remove("on"); return; }
+  if (!sec.hidden) { sec.hidden = true; btn.classList.remove("on"); this.audioPane = null; return; }
   btn.classList.add("on");
   sec.hidden = false;
   this.q(".panes").innerHTML = '<div class="pane note">读取摄像头参数…</div>';
@@ -721,6 +828,8 @@ Camera.prototype.buildSettings = function (d) {
   if (d.ptz) list.push(["云台", this.panePtz(d)]);
   var img = this.paneImage(d);
   if (img) list.push(["画面", img]);
+  this.audioPane = null;
+  if (d.audio) list.push(["录音", this.paneAudio()]);
   var last = store("tab." + this.id);
   list.forEach(function (t, i) {
     var b = el("button", null, esc(t[0]));
@@ -994,7 +1103,11 @@ var CAM_FIELDS = [
   {k: "max_width", label: "可选分辨率上限 宽", type: "number", ph: "不限"},
   {k: "max_height", label: "可选分辨率上限 高", type: "number", ph: "不限"},
   {k: "usb_vendor", label: "USB vendor (掉线重置用)", type: "text", ph: "如 2e1a"},
-  {k: "usb_reset", label: "掉线时自动 USB 重置", type: "bool"}
+  {k: "usb_reset", label: "掉线时自动 USB 重置", type: "bool"},
+  {legend: "录音"},
+  {k: "audio_device", label: "麦克风", type: "audio", wide: true,
+    hint: "选择后画面右上角会出现 🎙 录音按钮。录音与视频推流相互独立，文件保存在延时摄影目录下的 audio/ 里"},
+  {k: "audio_print", label: "打印时自动录音（打印结束自动停止）", type: "bool"}
 ];
 var SRC_NAME = {webui: "网页设置", env: "环境变量", "default": "默认值"};
 
@@ -1126,7 +1239,38 @@ var Settings = {
         if (f.ph) input.placeholder = f.ph;
         input.value = v == null || (f.type === "number" && !v && f.ph) ? "" : v;
         if (f.type === "device") input.setAttribute("list", "devList");
-        if (f.type === "printer") {
+        if (f.type === "audio") {
+          input = el("select");
+          var devs = (Settings.data.audio_devices || []);
+          input.appendChild(el("option", {value: ""}, "不录音"));
+          devs.forEach(function (a) { input.appendChild(el("option", {value: a.device}, esc(a.name))); });
+          if (v && !devs.some(function (a) { return a.device === v; }))
+            input.appendChild(el("option", {value: v}, esc(v + "（当前设置，未检测到）")));
+          input.value = v || "";
+          var arow = el("div", {class: "row"}), tbtn = el("button", {class: "btn", type: "button"}, "试听 3 秒");
+          var ares = el("span", {class: "test-res"});
+          arow.appendChild(input); arow.appendChild(tbtn);
+          w.appendChild(arow); w.appendChild(ares);
+          if (!devs.length) {
+            ares.className = "test-res err";
+            ares.textContent = "容器里没有检测到麦克风。确认 USB 麦克风已插好，并用新版 compose.yml 重建容器（需要映射 /dev/snd）。";
+          }
+          tbtn.onclick = function (e) {
+            e.preventDefault();
+            if (!input.value) { ares.className = "test-res err"; ares.textContent = "请先选择麦克风"; return; }
+            tbtn.disabled = true; ares.className = "test-res"; ares.textContent = "正在录 3 秒，请对着麦克风说话…";
+            fetch("api/settings/test-audio", {method: "POST", headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({device: input.value})}).then(function (r) {
+              if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || "HTTP " + r.status); });
+              return r.blob();
+            }).then(function (b) {
+              ares.className = "test-res ok"; ares.textContent = "✓ 录到了，正在播放：";
+              var au = el("audio", {controls: ""}); au.src = URL.createObjectURL(b);
+              ares.appendChild(au); au.play().catch(function () {});
+            }).catch(function (e2) { ares.className = "test-res err"; ares.textContent = "✕ " + e2.message; })
+              .finally(function () { tbtn.disabled = false; });
+          };
+        } else if (f.type === "printer") {
           var row = el("div", {class: "row"}), btn = el("button", {class: "btn", type: "button"}, "测试连接");
           var res = el("span", {class: "test-res"});
           row.appendChild(input); row.appendChild(btn);
@@ -1260,6 +1404,7 @@ var App = {
       if (document.hidden) return;
       Object.keys(CAMS).forEach(function (id) { CAMS[id].refreshPrinter(); });
     }, 5000);
+    setInterval(function () { Object.keys(CAMS).forEach(function (id) { if (CAMS[id].rec) CAMS[id].tickRecording(); }); }, 1000);
     Light.init();
     setInterval(function () { if (!document.hidden) Light.refresh(); }, 10000);
   },

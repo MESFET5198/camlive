@@ -14,6 +14,7 @@ import urllib.request
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import camaudio
 import camsettings
 
 # 运行时配置放在 /app/data(不纳入 git), WebUI 修改的就是这里;
@@ -40,6 +41,7 @@ STREAMS = None  # StreamManager 实例, 启动时创建
 PRINTERS = None  # PrinterMonitor 实例, 启动时创建
 TIMELAPSE = None  # TimelapseManager 实例, 启动时创建
 LIGHT_AUTOMATION = None  # LightAutomation 实例, 启动时创建
+AUDIO = None  # camaudio.Recorder 实例, 启动时创建
 
 # 延时拍摄: 每4秒抓1帧, 合成30fps视频 => 2小时(7200s)压缩为1分钟(1800帧), 即120倍速
 TIMELAPSE_ROOT = "/timelapse"
@@ -624,6 +626,8 @@ class StreamManager:
         # 休眠模式: 每 10 轮(~30s)检查打印机状态
         if self.cycle % 5 == 0:
             self._sleep_check()
+        if AUDIO is not None:
+            AUDIO.watch({c["id"]: c for c in load_cams()}, PRINTERS.state)
         for cam in load_cams():
             if not cam.get("printer"):
                 continue
@@ -1005,7 +1009,49 @@ class Handler(SimpleHTTPRequestHandler):
                 "printer": bool(cam.get("printer")),
                 "printer_light": cam.get("printer_light"),
                 "online": online,
-                "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False}
+                "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False,
+                "audio": bool(cam.get("audio_device")),
+                "recording": AUDIO.status(cam["id"]) if AUDIO else None}
+
+    def _send_file(self, p, ctype, download=False):
+        """发送文件, 支持 Range(音频播放器拖动进度需要)"""
+        size = os.path.getsize(p)
+        start, end = 0, size - 1
+        rng = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+        if rng and (rng.group(1) or rng.group(2)):
+            if rng.group(1):
+                start = int(rng.group(1))
+                end = int(rng.group(2)) if rng.group(2) else size - 1
+            else:
+                start = max(0, size - int(rng.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename=\"%s\"" % os.path.basename(p))
+        self.end_headers()
+        with open(p, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            try:
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def do_GET(self):
         if not self._authorized():
@@ -1016,9 +1062,30 @@ class Handler(SimpleHTTPRequestHandler):
                         "auth": camsettings.auth_mode()[0],
                         "light_max_brightness": LIGHT_MAX_BRIGHTNESS})
             return
+        m = re.match(r"^/api/cam/([^/]+)/audio$", path)
+        if m:
+            cam = get_cam(m.group(1))
+            if not cam:
+                self._json({"error": "no such camera"}, 404)
+                return
+            cid = cam["id"]
+            self._json({"device": cam.get("audio_device") or "", "auto": bool(cam.get("audio_print")),
+                        "recording": AUDIO.status(cid), "error": AUDIO.errors.get(cid),
+                        "files": AUDIO.files(cid)})
+            return
+        m = re.match(r"^/api/cam/([^/]+)/audio/file/([^/]+)$", path)
+        if m:
+            p = AUDIO.file_path(m.group(1), urllib.parse.unquote(m.group(2)))
+            if not p:
+                self._json({"error": "no such file"}, 404)
+                return
+            self._send_file(p, "audio/mpeg",
+                            download=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("dl"))
+            return
         if path == "/api/settings":
             self._json({"system": camsettings.public_system(), "cameras": load_cams(),
                         "devices": camsettings.list_devices(),
+                        "audio_devices": camaudio.list_devices(),
                         "mediamtx": MEDIAMTX_STATE})
             return
         if path == "/api/light/health":
@@ -1157,7 +1224,23 @@ class Handler(SimpleHTTPRequestHandler):
     def do_DELETE(self):
         if not self._authorized():
             return
-        m = re.match(r"^/api/settings/cameras/([^/]+)$", urllib.parse.urlsplit(self.path).path)
+        path = urllib.parse.urlsplit(self.path).path
+        m = re.match(r"^/api/cam/([^/]+)/audio/file/([^/]+)$", path)
+        if m:
+            cid, name = m.group(1), urllib.parse.unquote(m.group(2))
+            p = AUDIO.file_path(cid, name)
+            if not p:
+                self._json({"error": "no such file"}, 404)
+                return
+            st = AUDIO.status(cid)
+            if st and st["file"] == name:
+                self._json({"error": "正在录音的文件不能删除, 先停止录音"}, 400)
+                return
+            os.unlink(p)
+            print("[audio] %s 删除录音 %s" % (cid, name), flush=True)
+            self._json({"ok": True})
+            return
+        m = re.match(r"^/api/settings/cameras/([^/]+)$", path)
         if not m:
             self._json({"error": "not found"}, 404)
             return
@@ -1173,6 +1256,7 @@ class Handler(SimpleHTTPRequestHandler):
         STREAMS.sleeping.pop(cid, None)
         if TIMELAPSE is not None and cid in TIMELAPSE.active:
             TIMELAPSE.stop({"id": cid})
+        AUDIO.stop(cid)
         print("[settings] 删除摄像头 %s" % cid, flush=True)
         self._json({"ok": True})
 
@@ -1189,6 +1273,24 @@ class Handler(SimpleHTTPRequestHandler):
             threading.Thread(target=sync_mediamtx, daemon=True).start()
             print("[settings] 系统设置已更新", flush=True)
             self._json({"ok": True, "system": camsettings.public_system()})
+            return
+        if path == "/api/settings/test-audio":
+            dev = str(req.get("device") or "").strip()
+            if not camaudio.DEVICE_RE.match(dev):
+                self._json({"error": "请选择麦克风"}, 400)
+                return
+            if any(a["device"] == dev for a in AUDIO.active.values()):
+                self._json({"error": "这个麦克风正在录音, 先停止录音再试听"}, 409)
+                return
+            data, err = camaudio.test_clip(dev, 3)
+            if err:
+                self._json({"error": err}, 502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if path == "/api/settings/test-printer":
             url = str(req.get("url") or "").strip().rstrip("/")
@@ -1333,6 +1435,25 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as e:
                 self._json({"error": "printer light command failed: %s" % e}, 502)
             return
+        m = re.match(r"^/api/cam/([^/]+)/audio/(start|stop)$", path)
+        if m:
+            cam = get_cam(m.group(1))
+            if not cam:
+                self._json({"error": "no such camera"}, 404)
+                return
+            if m.group(2) == "stop":
+                a = AUDIO.stop(cam["id"])
+                self._json({"ok": True, "file": os.path.basename(a["path"]) if a else None})
+                return
+            req = self._body()
+            if req is None:
+                return
+            a, err = AUDIO.start(cam, auto=False, label=str(req.get("label") or ""))
+            if err:
+                self._json({"error": err}, 400)
+                return
+            self._json({"ok": True, "recording": AUDIO.status(cam["id"])})
+            return
         m = re.match(r"^/api/cam/([^/]+)/wake$", self.path)
         if m:
             cam = get_cam(m.group(1))
@@ -1476,6 +1597,7 @@ if __name__ == "__main__":
     STREAMS = StreamManager()
     PRINTERS = PrinterMonitor()
     TIMELAPSE = TimelapseManager()
+    AUDIO = camaudio.Recorder(TIMELAPSE_ROOT)
     LIGHT_AUTOMATION = LightAutomation()
     LAST_SEEN = [time.time()]  # 页面心跳(任意观众)
     for cam in load_cams():

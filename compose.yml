@@ -17,9 +17,14 @@ services:
       - /dev/video3:/dev/video3
       # Intel 核显(VAAPI 硬编码用); AMD/其他机器可删掉此行(自动回退软编码)
       - /dev/dri/renderD128:/dev/dri/renderD128
+    # 录音: 允许容器访问 ALSA 声卡(字符设备主设备号 116)。
+    # 用目录挂载而不是 devices 映射: 宿主机没有声卡时也能正常启动, USB 麦克风热插拔也能识别
+    device_cgroup_rules:
+      - "c 116:* rmw"
     volumes:
       - /sys/bus/usb/devices:/sys/bus/usb/devices:rw
       - ./config:/app
+      - /dev/snd:/dev/snd
       # 延时拍摄录像存储(飞牛NAS /vol2/1000/TimeLapse)
       - /vol2/1000/TimeLapse:/timelapse
     ports:
