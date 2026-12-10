@@ -10,7 +10,7 @@
 有人在看时才连接打印机, 没人用 30 秒后断开。
 
 X1 / X1C / X1E / H2D 等机型的摄像头是标准 RTSPS, 不经过这里, ffmpeg 直接读
-rtsps://bblp:<访问码>@<IP>:322/streaming/live/1 (打印机上需打开「局域网模式」里的「LAN Only Liveview」)。
+rtsps://bblp:<访问码>@<IP>:322/streaming/live/1 (打印机网络设置里打开「LAN Only Liveview」即可, 不需要开启局域网模式)。
 """
 import re
 import socket

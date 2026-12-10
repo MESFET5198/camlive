@@ -1336,7 +1336,7 @@ var Settings = {
     bModel.style.flex = "1.3";
     bb.appendChild(bModel); bb.appendChild(bIp); bb.appendChild(bCode);
     var bHint = el("span", {class: "hint", hidden: ""},
-      "访问码和 IP 在打印机屏幕「设置 → 网络/WLAN」里查看。X1/H2D 系列需在打印机上打开「局域网模式 → LAN Only Liveview」。" +
+      "访问码和 IP 在打印机屏幕「设置 → 网络/WLAN」里查看。X1/H2D 系列需在打印机网络设置里打开「LAN Only Liveview（局域网直播）」，不需要开启局域网模式，云功能照常可用。" +
       "P1/A1 系列摄像头只有约 1~5 帧/秒；同一时间只能有一个程序连接打印机摄像头（看画面时关掉 Bambu Studio / Handy 的摄像头）。");
     row.appendChild(sel); row.appendChild(refresh);
     w.appendChild(row); w.appendChild(input); w.appendChild(bb); w.appendChild(bHint); w.appendChild(fmtSel); w.appendChild(note);

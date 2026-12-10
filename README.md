@@ -101,8 +101,8 @@ USB 摄像头、麦克风在 设置 → 摄像头 里直接下拉选择(会列�
 
 设置 → 摄像头 → 摄像头下拉框选「拓竹 Bambu 打印机摄像头」，选型号、填打印机 IP 和访问码（打印机屏幕「设置 → 网络/WLAN」里查看）：
 
-- **X1 / X1C / X1E / H2D / P2S**：标准 RTSPS 视频流，需在打印机上打开「局域网模式 → LAN Only Liveview」
-- **P1P / P1S / A1 / A1 mini**：拓竹私有协议（6000 端口），camlive 内置转换，帧率约 1~5 fps
+- **X1 / X1C / X1E / H2D / P2S**：标准 RTSPS 视频流，需在打印机网络设置里打开「LAN Only Liveview（局域网直播）」；这是单独的开关，**不需要**开启局域网模式（LAN Only Mode），拓竹云和 Bambu Handy 照常可用
+- **P1P / P1S / A1 / A1 mini**：拓竹私有协议（6000 端口），camlive 内置转换，帧率约 1~5 fps，打印机上不需要改任何设置
 - 同一时间只有一个程序能连接打印机摄像头，看画面时请关掉 Bambu Studio / Bambu Handy 里的摄像头
 - 推流、WebRTC、延时摄影都可用；打印进度目前只支持 Klipper/Moonraker（拓竹的进度走 MQTT，暂未接入）
 
