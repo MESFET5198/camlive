@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import time
@@ -110,10 +111,30 @@ FINISHED_STATES = ("complete", "cancelled", "error")
 PRINTER_FRESH = 15      # 缓存超过该时间视为离线
 
 
+def printer_open(url, data=None, method="GET", headers=None, timeout=4):
+    """访问打印机 HTTP 接口；若为 .local 域名则解析并在连接异常时失效重查一次。"""
+    resolved, host = P.resolve_url(url)
+    for attempt in range(2):
+        req = urllib.request.Request(resolved, data=data, method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            if attempt == 0 and host:
+                P.invalidate_local_host(host)
+                new_resolved, _ = P.resolve_url(url)
+                if new_resolved != resolved:
+                    resolved = new_resolved
+                    continue
+            raise
+
+
 def http_json(url, method="GET", timeout=4):
-    req = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
+    return json.loads(printer_open(url, method=method, timeout=timeout) or b"{}")
 
 
 _ARCO_LIGHT_CACHE = {}  # printer URL -> {ts, on}; gcode_store 查询短缓存
@@ -151,10 +172,14 @@ def set_phrozen_arco_light(url, on):
     """使用 ARCO 原厂显示程序支持的 P0 指令切换舱内灯。"""
     script = "P0 LED_SetState=%d" % (1 if on else 0)
     body = json.dumps({"script": script}).encode()
-    req = urllib.request.Request(url + "/printer/gcode/script", data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=5) as r:
-        result = json.loads(r.read() or b"{}")
+    raw = printer_open(
+        url + "/printer/gcode/script",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        timeout=5,
+    )
+    result = json.loads(raw or b"{}")
     with _ARCO_LIGHT_LOCK:
         _ARCO_LIGHT_CACHE[url] = {"ts": time.time(), "on": bool(on)}
     return result
@@ -1530,10 +1555,8 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 # Moonraker 接口是 /printer/print/{pause,resume,cancel}
                 # (以前写成 /printer/pause, 一直 404, 导致暂停/取消无效)
-                with urllib.request.urlopen(urllib.request.Request(
-                        cam["printer"] + "/printer/print/" + cmd, data=b"", method="POST"),
-                        timeout=10) as r:
-                    r.read()
+                printer_open(cam["printer"] + "/printer/print/" + cmd,
+                             data=b"", method="POST", timeout=10)
                 self._json({"ok": True})
             except Exception as e:
                 self._json({"error": "printer cmd failed: %s" % e}, 502)

@@ -27,6 +27,8 @@ services:
       - /dev/snd:/dev/snd
       # 延时拍摄录像存储(飞牛NAS /vol2/1000/TimeLapse)
       - /vol2/1000/TimeLapse:/timelapse
+      # 让桥接网络容器也能通过宿主机 avahi-daemon 解析打印机/摄像头的 .local mDNS 域名
+      - /var/run/avahi-daemon:/var/run/avahi-daemon:ro
     ports:
       - "${PORT:-8081}:8081"
     extra_hosts:

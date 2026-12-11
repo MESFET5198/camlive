@@ -7,8 +7,12 @@ Windows:       摄像头和麦克风都用 DirectShow, 配置里写成 "dshow:<�
 """
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
+import time
+import urllib.parse
 
 WINDOWS = os.name == "nt"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +59,87 @@ def is_local(dev):
 
 # bambu.py 桥接服务的本机端口(server.py 启动时设置, 子进程通过环境变量拿到)
 BAMBU_PORT = int(os.environ.get("CAMLIVE_BAMBU_PORT") or 18090)
+
+
+_MDNS_CACHE = {}  # host -> (ip, ts)
+_MDNS_LOCK = threading.Lock()
+_MDNS_TTL = 30
+AVAHI_SOCKET = "/var/run/avahi-daemon/socket"
+
+
+def _resolve_avahi(host):
+    """通过宿主机 Avahi 守护进程 Unix socket 将 .local 域名解析为 IPv4。"""
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(AVAHI_SOCKET)
+        s.sendall(("RESOLVE-HOSTNAME-IPV4 %s\n" % host).encode("ascii"))
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        line = data.decode("utf-8", "replace").strip()
+        if line.startswith("+ "):
+            parts = line.split()
+            if len(parts) >= 5:
+                return parts[4]
+    finally:
+        s.close()
+    return None
+
+
+def resolve_local_host(host):
+    """带短 TTL 缓存解析 .local 域名；优先使用 Avahi socket，回退系统 DNS。"""
+    key = (host or "").rstrip(".").lower()
+    if not key.endswith(".local"):
+        return host
+    now = time.time()
+    with _MDNS_LOCK:
+        hit = _MDNS_CACHE.get(key)
+    if hit and now - hit[1] < _MDNS_TTL:
+        return hit[0]
+    ip = None
+    if not WINDOWS and os.path.exists(AVAHI_SOCKET):
+        try:
+            ip = _resolve_avahi(key)
+        except Exception:
+            ip = None
+    if not ip:
+        try:
+            ip = socket.gethostbyname(key)
+        except Exception:
+            return hit[0] if hit else host
+    with _MDNS_LOCK:
+        _MDNS_CACHE[key] = (ip, now)
+    return ip
+
+
+def invalidate_local_host(host):
+    key = (host or "").rstrip(".").lower()
+    with _MDNS_LOCK:
+        _MDNS_CACHE.pop(key, None)
+
+
+def resolve_url(url):
+    """将 URL 中的 .local 主机名替换为解析后的 IPv4 地址，返回 (resolved_url, host_or_None)。"""
+    p = urllib.parse.urlsplit(url)
+    host = p.hostname
+    if not host or not host.rstrip(".").lower().endswith(".local"):
+        return url, None
+    ip = resolve_local_host(host)
+    if not ip or ip == host:
+        return url, host
+    netloc = ip if p.port is None else "%s:%d" % (ip, p.port)
+    if p.username is not None:
+        auth = urllib.parse.quote(p.username, safe="")
+        if p.password is not None:
+            auth += ":" + urllib.parse.quote(p.password, safe="")
+        netloc = auth + "@" + netloc
+    return urllib.parse.urlunsplit((p.scheme, netloc, p.path, p.query, p.fragment)), host
 
 
 def effective_device(cam):
@@ -224,9 +309,9 @@ def video_input_args(cam):
     w, h, fps = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
     fmt = cam.get("input_format", "mjpeg")
     if is_http(dev):
-        return ["-f", "mpjpeg", "-thread_queue_size", "512", "-i", dev]
+        return ["-f", "mpjpeg", "-thread_queue_size", "512", "-i", resolve_url(dev)[0]]
     if is_rtsp(dev):
-        return ["-rtsp_transport", "tcp", "-thread_queue_size", "512", "-i", dev]
+        return ["-rtsp_transport", "tcp", "-thread_queue_size", "512", "-i", resolve_url(dev)[0]]
     if is_dshow(dev):
         a = ["-f", "dshow", "-thread_queue_size", "512", "-rtbufsize", "256M",
              "-video_size", "%dx%d" % (w, h), "-framerate", str(fps)]
