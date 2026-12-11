@@ -45,6 +45,7 @@ PRINTERS = None  # PrinterMonitor 实例, 启动时创建
 TIMELAPSE = None  # TimelapseManager 实例, 启动时创建
 LIGHT_AUTOMATION = None  # LightAutomation 实例, 启动时创建
 AUDIO = None  # camaudio.Recorder 实例, 启动时创建
+BAMBU = None  # bambu.BridgeServer 实例, 启动时创建
 
 # 延时拍摄: 每4秒抓1帧, 合成30fps视频 => 2小时(7200s)压缩为1分钟(1800帧), 即120倍速
 TIMELAPSE_ROOT = P.TIMELAPSE_ROOT
@@ -559,6 +560,50 @@ def switch_config(cam, w, h, fps):
     return ok
 
 
+# 摄像头日志里常见的 ffmpeg 错误 -> 页面上显示的原因
+_ERR_HINTS = (
+    (("connection refused",), "连不上摄像头(连接被拒绝): 检查地址和端口; 拓竹 X1/H2D 系列确认打印机上已打开「LAN Only Liveview」"),
+    (("timed out", "timeout"), "连接摄像头超时: 检查 IP 是否正确、和这台电脑是否在同一局域网"),
+    (("no route to host", "network is unreachable", "host is unreachable"), "网络不通: 检查 IP 是否正确、和这台电脑是否在同一局域网"),
+    (("401", "unauthorized"), "认证失败: 检查访问码或用户名/密码"),
+    (("404 not found", "server returned 404"), "摄像头地址不存在(404): 检查地址路径"),
+    (("could not find video device", "could not run graph", "i/o error", "device or resource busy",
+      "cannot open video device", "no such file or directory"),
+     "打不开摄像头: 可能被其他软件占用, 或者摄像头不支持当前的分辨率/帧率/格式"),
+    (("invalid data found",), "收到的数据不是视频流: 检查摄像头地址"),
+)
+_LOG_NOISE = ("deprecated pixel format", "last message repeated", "dual output enabled", "live audio enabled",
+              "format ok", "format retry", "queue input is backward", "non-monotonic dts")
+
+
+LAST_PROBLEM = {}  # cid -> 最近一次分析出的原因
+
+
+def stream_problem(cam):
+    """画面没出来时, 给页面一个看得懂的原因(没有明确错误时返回 None)"""
+    cid = cam["id"]
+    if P.is_bambu(cam.get("device")) and BAMBU is not None:
+        err = BAMBU.status(cid).get("error")
+        if err:
+            return "拓竹摄像头: " + err
+    try:
+        with open(os.path.join(LOGDIR, "cam-%s.log" % cid), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        low = line.strip().lower()
+        if not low or any(n in low for n in _LOG_NOISE):
+            continue
+        for keys, hint in _ERR_HINTS:
+            if any(k in low for k in keys):
+                return hint
+        return P.mask_device(re.sub(r"^\[[^\]]*@ 0x[0-9a-f]+\]\s*", "", line.strip()))[:160]
+    return None
+
+
 def live_audio(cam):
     """直播带声音: 麦克风由推流进程使用(仅 h264 推流模式)"""
     return bool(cam and cam.get("audio_live") and cam.get("audio_device") and cam.get("mode") != "mjpeg")
@@ -1008,7 +1053,27 @@ class TimelapseManager:
 
 
 AUTH_OK = {}  # 已验证的 Authorization 头 -> 过期时间
-MEDIAMTX_STATE = {"ok": None, "hosts": None, "error": None}
+MEDIAMTX_STATE = {"ok": None, "hosts": None, "error": None, "up": None}
+
+
+def check_mediamtx():
+    """mediamtx 是否在运行(WebRTC 播放靠它); 不在时页面自动改用 HLS"""
+    try:
+        http_json(MEDIAMTX_API + "/v3/paths/list", timeout=3)
+        up = True
+    except Exception:
+        up = False
+    was = MEDIAMTX_STATE.get("up")
+    MEDIAMTX_STATE["up"] = up
+    if up != was:
+        print("[mediamtx] %s" % ("已连接" if up else "连不上 %s, WebRTC 不可用, 页面将使用 HLS" % MEDIAMTX_API),
+              flush=True)
+    if up and was is False and STREAMS is not None:
+        # mediamtx 恢复: 推流里 WebRTC 那一路之前已经断开(onfail=ignore), 重启推流重新连上
+        for cam in load_cams():
+            if cam.get("webrtc") and cam.get("mode") != "mjpeg" and cam["id"] in STREAMS.procs \
+                    and not STREAMS.sleeping.get(cam["id"]):
+                STREAMS.start_cam(cam)
 
 
 def sync_mediamtx():
@@ -1097,6 +1162,20 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _problem(cam, online):
+        """画面没出来的原因: 连续 3 次(约 9 秒)不健康才报, 避免刚启动时误报;
+        看门狗重启推流期间沿用上一次的原因, 恢复后清除"""
+        cid = cam["id"]
+        if online or STREAMS.sleeping.get(cid):
+            LAST_PROBLEM.pop(cid, None)
+            return None
+        if getattr(STREAMS, "stale_cnt", {}).get(cid, 0) >= 3:
+            p = stream_problem(cam)
+            if p:
+                LAST_PROBLEM[cid] = p
+        return LAST_PROBLEM.get(cid)
+
     def _cam_summary(self, cam):
         online = (STREAMS.procs.get(cam["id"]) is not None and
                   STREAMS.procs[cam["id"]].poll() is None) if cam.get("mode") == "mjpeg" else is_online(cam["id"])
@@ -1111,9 +1190,11 @@ class Handler(SimpleHTTPRequestHandler):
                 "bitrate": cam.get("bitrate", ""),
                 "stream": cam["id"] + ".m3u8",
                 "webrtc": bool(cam.get("webrtc", False)),
+                "webrtc_ok": MEDIAMTX_STATE.get("up") is not False,
                 "printer": bool(cam.get("printer")),
                 "printer_light": cam.get("printer_light"),
                 "online": online,
+                "error": self._problem(cam, online),
                 "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False,
                 "audio": bool(cam.get("audio_device")),
                 "audio_live": live_audio(cam),
@@ -1749,6 +1830,8 @@ if __name__ == "__main__":
             time.sleep(3)
             STREAMS.check()
             n += 1
+            if n % 10 == 1:  # ~30 秒检查一次 mediamtx 是否在运行
+                check_mediamtx()
             if n % 20 == 1:  # ~1 分钟同步一次 mediamtx 设置
                 sync_mediamtx()
 

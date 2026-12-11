@@ -100,7 +100,7 @@ body.solo .cam.focus .stage{aspect-ratio:auto;height:calc(100vh - 230px);min-hei
 .cam:fullscreen{border:0;border-radius:0}
 .cam:fullscreen .stage{aspect-ratio:auto;flex:1}
 .ov{position:absolute;z-index:3;pointer-events:none}
-.ov.msg{inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:var(--dim);font-size:13px;background:rgba(0,0,0,.35)}
+.ov.msg{inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:var(--dim);font-size:13px;background:rgba(0,0,0,.35);padding:0 20px;text-align:center;line-height:1.6}
 .ov.msg .spin{width:22px;height:22px;border:2px solid #374151;border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite}
 .ov.msg button{pointer-events:auto}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -538,7 +538,8 @@ Camera.prototype.hideMsg = function () { this.q(".ov.msg").hidden = true; };
 
 Camera.prototype.wantedView = function () {
   if ((this.info.mode || "h264") === "mjpeg") return "mjpeg";
-  if (this.info.webrtc) return store("src." + this.id) === "hls" ? "hls" : "webrtc";
+  /* mediamtx 没在运行时 WebRTC 播放页打不开, 自动改用 HLS */
+  if (this.info.webrtc && this.info.webrtc_ok !== false) return store("src." + this.id) === "hls" ? "hls" : "webrtc";
   return "hls";
 };
 Camera.prototype.applyView = function (force) {
@@ -574,8 +575,12 @@ Camera.prototype.applyView = function (force) {
     this.frame.src = u + (u.indexOf("?") < 0 ? "?" : "&") + "controls=false&muted=" + !this.soundOn + "&autoplay=true&playsinline=true";
   }
 };
+Camera.prototype.errMsg = function () {
+  return "画面没有出来：" + this._err + "（自动重试中，详情见 logs/cam-" + this.id + ".log）";
+};
 Camera.prototype.onPlayer = function (st, why) {
   if (this.view !== "hls") return;
+  if (st !== "playing" && this._err) return this.showMsg(this.errMsg(), true);  /* 有明确原因时不显示泛泛的播放器错误 */
   if (st === "playing") this.hideMsg();
   else if (st === "loading") { if (!this.q(".ov.msg").hidden) this.showMsg("连接中…", true); }
   else if (st === "recover") this.showMsg("恢复中…（" + why + "）", true);
@@ -597,7 +602,19 @@ Camera.prototype.updateStatus = function (d) {
   this.q(".b-snd").hidden = !d.audio_live;
   if (!d.audio_live && this.soundOn) this.setSound(false);
   this.setAspect(d.width, d.height);
+  var wb = this.q('.src button[data-src="webrtc"]');
+  wb.disabled = d.webrtc_ok === false;
+  wb.title = d.webrtc_ok === false ? "mediamtx 没有在运行，WebRTC 暂不可用（已自动改用 HLS）" : "";
   if (wasSleeping !== d.sleeping || oldMode !== d.mode || !this.view) this.applyView(true);
+  else if (this.wantedView() !== this.view) this.applyView();
+  /* 画面一直没出来: 显示后端从日志里分析出的原因; 恢复后重新连接播放器 */
+  if (!d.online && !d.sleeping && d.error) {
+    this._err = d.error;
+    this.showMsg(this.errMsg(), true);
+  } else if (this._err && d.online) {
+    this._err = null;
+    this.applyView(true);
+  }
 };
 
 /* ---------- 直播声音: 默认静音(浏览器只允许静音自动播放), 点 🔇 打开 ---------- */

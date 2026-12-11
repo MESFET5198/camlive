@@ -144,7 +144,8 @@ def build(cam, webroot=None, rtsp=None):
     out = "[f=hls:hls_time=2:hls_list_size=4:hls_flags=delete_segments%s]%s" % (
         hls_sel, P.ffpath(os.path.join(webroot, cid + ".m3u8")))
     if cam.get("webrtc"):
-        out += "|[f=rtsp:rtsp_transport=tcp%s]%s/%s" % (rtsp_sel, rtsp.rstrip("/"), cid)
+        # onfail=ignore: mediamtx 没运行/断开时只丢掉 WebRTC 这一路, HLS 照常(默认会整个 ffmpeg 退出)
+        out += "|[f=rtsp:rtsp_transport=tcp:onfail=ignore%s]%s/%s" % (rtsp_sel, rtsp.rstrip("/"), cid)
 
     return (["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin"] + inp + aud + enc +
             ["-bf", "0", "-r", str(fps), "-fps_mode", "cfr",

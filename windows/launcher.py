@@ -154,6 +154,16 @@ def main():
     print(" 关闭这个窗口即可退出 camlive")
     print("=" * 60)
 
+    def _watch_mtx():
+        # mediamtx 起不来(端口被占用、被杀毒软件拦截等)时在窗口里提示, WebRTC 不可用但 HLS 照常
+        time.sleep(4)
+        for p in procs[:-1]:
+            if p.poll() is not None:
+                print("[提示] mediamtx 启动失败(退出码 %s), WebRTC 低延迟播放不可用, 画面会自动改用 HLS。"
+                      "原因见 logs\\mediamtx.log; 常见原因: 8889/8554/9997 端口被占用(例如同时开着 Docker 版 camlive)"
+                      % p.returncode, flush=True)
+    threading.Thread(target=_watch_mtx, daemon=True).start()
+
     if open_browser:
         def _open():
             for _ in range(30):

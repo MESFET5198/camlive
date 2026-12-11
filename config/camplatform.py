@@ -223,10 +223,12 @@ def video_input_args(cam):
     dev = effective_device(cam) or "/dev/video0"
     w, h, fps = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
     fmt = cam.get("input_format", "mjpeg")
+    # 网络源加 15 秒读写超时: 连上了却收不到数据时 ffmpeg 会退出(并在日志里留下原因), 由看门狗重连,
+    # 而不是一直卡着
     if is_http(dev):
-        return ["-f", "mpjpeg", "-thread_queue_size", "512", "-i", dev]
+        return ["-f", "mpjpeg", "-rw_timeout", "15000000", "-thread_queue_size", "512", "-i", dev]
     if is_rtsp(dev):
-        return ["-rtsp_transport", "tcp", "-thread_queue_size", "512", "-i", dev]
+        return ["-rtsp_transport", "tcp", "-timeout", "15000000", "-thread_queue_size", "512", "-i", dev]
     if is_dshow(dev):
         a = ["-f", "dshow", "-thread_queue_size", "512", "-rtbufsize", "256M",
              "-video_size", "%dx%d" % (w, h), "-framerate", str(fps)]
