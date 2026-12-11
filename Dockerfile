@@ -14,8 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY config/ /app.default/
 COPY config.example/cameras.json /app.default/cameras.json
 RUN rm -rf /app.default/logs && \
-    chmod +x /app.default/entrypoint.sh /app.default/run_stream.sh \
-    /app.default/cam_conf.py /app.default/cam_ids.py /app.default/mjpeg_server.py \
+    chmod +x /app.default/entrypoint.sh /app.default/run_stream.py \
+    /app.default/cam_ids.py /app.default/mjpeg_server.py \
     /app.default/timelapse_snapshot.py
 
 VOLUME ["/app"]

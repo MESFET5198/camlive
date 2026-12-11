@@ -21,8 +21,10 @@ import sys
 import threading
 import time
 
+import camplatform
+
 cid, dev, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
-with open("/app/cameras.json") as f:
+with open(os.environ.get("CAMLIVE_CAMS", os.path.join(camplatform.DATA_DIR, "cameras.json")), encoding="utf-8") as f:
     cam = next(c for c in json.load(f) if c["id"] == cid)
 W, H, FPS = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
 
@@ -30,9 +32,8 @@ if dev.startswith(("http://", "https://")):
     input_args = ["-f", "mpjpeg", "-i", dev]
 else:
     # 输入格式跟随配置(例如 Insta360 只有 h264 才有高分辨率), 输出统一重编码为 MJPEG
-    input_args = ["-f", "v4l2", "-input_format", cam.get("input_format", "mjpeg"),
-                  "-video_size", "%dx%d" % (W, H), "-framerate", str(FPS),
-                  "-i", dev]
+    # Linux: v4l2; Windows: DirectShow
+    input_args = camplatform.video_input_args(dict(cam, device=dev))
 
 ROTATE = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
 filters = []

@@ -1,0 +1,31 @@
+# camlive Windows 版用的 mediamtx 配置(与 Docker 版相同, 只是 RTSP 和控制 API 只监听本机)
+logLevel: info
+
+# camlive 把画面推到这里(只在本机使用)
+rtsp: true
+rtspAddress: 127.0.0.1:8554
+
+# 浏览器 WebRTC 播放(局域网访问)
+webrtc: true
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+
+# 用不到的协议关掉, 避免占用端口
+rtmp: false
+hls: false
+srt: false
+
+# 控制 API: camlive 用它下发 WebUI 中的设置, 只监听本机
+api: true
+apiAddress: 127.0.0.1:9997
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+paths:
+  all_others:

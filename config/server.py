@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import base64
 import glob
-import hmac
 import json
 import os
 import re
@@ -15,28 +14,50 @@ import urllib.request
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-CAMS_FILE = "/app/cameras.json"
-WEBROOT = "/app"
-LOGDIR = "/app/logs"
+import bambu
+import camaudio
+import camplatform as P
+import camsettings
+import run_stream
+
+# 运行时配置放在 <程序目录>/data(Docker 里是 /app/data, 不纳入 git), WebUI 修改的就是这里;
+# 首次启动时从 <程序目录>/cameras.json 复制一份作为初始配置。
+DATA_DIR = P.DATA_DIR
+SEED_CAMS = P.SEED_CAMS
+CAMS_FILE = os.path.join(DATA_DIR, "cameras.json")
+
+
+def init_data_dir():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(CAMS_FILE) and os.path.exists(SEED_CAMS):
+        shutil.copyfile(SEED_CAMS, CAMS_FILE)
+        print("[init] 从 %s 初始化运行配置 %s" % (SEED_CAMS, CAMS_FILE), flush=True)
+    # 子进程(run_stream.py/mjpeg_server.py)通过环境变量找到同一份配置
+    os.environ["CAMLIVE_CAMS"] = CAMS_FILE
+    os.environ.setdefault("CAMLIVE_SETTINGS", os.path.join(DATA_DIR, "settings.json"))
+    camsettings.SETTINGS_FILE = os.environ["CAMLIVE_SETTINGS"]
+WEBROOT = P.WEBROOT
+LOGDIR = P.LOGDIR
 
 FMT_FIELDS = ("width", "height", "fps", "bitrate")
 STREAMS = None  # StreamManager 实例, 启动时创建
 PRINTERS = None  # PrinterMonitor 实例, 启动时创建
 TIMELAPSE = None  # TimelapseManager 实例, 启动时创建
 LIGHT_AUTOMATION = None  # LightAutomation 实例, 启动时创建
+AUDIO = None  # camaudio.Recorder 实例, 启动时创建
 
 # 延时拍摄: 每4秒抓1帧, 合成30fps视频 => 2小时(7200s)压缩为1分钟(1800帧), 即120倍速
-TIMELAPSE_ROOT = "/timelapse"
+TIMELAPSE_ROOT = P.TIMELAPSE_ROOT
 TIMELAPSE_FPS = 30
 TIMELAPSE_INTERVAL = 4
-LIGHT_API_URL = os.environ.get("LIGHT_API_URL", "http://127.0.0.1:8788").rstrip("/")
+TIMELAPSE_HOLD = 10   # 视频结尾停在成品画面的秒数(可在设置页按摄像头修改 timelapse_hold)
+ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}
 LIGHT_MAX_BRIGHTNESS = 191  # 75% of 255; enforced by camlive before forwarding
 
-# 访问控制: 设置 CAMLIVE_PASSWORD 后所有页面/接口都需要 HTTP Basic 认证
-AUTH_USER = os.environ.get("CAMLIVE_USER", "admin")
-AUTH_PASSWORD = os.environ.get("CAMLIVE_PASSWORD", "")
-# WebRTC 播放页地址模板; {host} 替换为浏览器访问的主机名, {id} 为摄像头 id
-WEBRTC_URL = os.environ.get("WEBRTC_URL", "http://{host}:8889/{id}/")
+# 访问密码、WebRTC 地址、补光灯地址、局域网 IP 等系统设置见 camsettings.py:
+# WebUI 设置页保存到 settings.json, 未设置时回退到环境变量(.env)。
+# mediamtx 控制 API(仅 docker 内网可达), 用于把 WebUI 中设置的局域网 IP 下发给 mediamtx
+MEDIAMTX_API = os.environ.get("MEDIAMTX_API", "http://mediamtx:9997").rstrip("/")
 # 只允许下载这些静态文件; cameras.json、源码、日志等一律 404
 STATIC_ALLOW = re.compile(r"^/(?:index\.html|hls\.js|favicon\.ico|vendor/[\w.\-]+\.js|[\w\-]+\.m3u8|[\w\-]+\.ts)?$")
 
@@ -44,7 +65,8 @@ STATIC_ALLOW = re.compile(r"^/(?:index\.html|hls\.js|favicon\.ico|vendor/[\w.\-]
 def light_request(path, method="GET", body=None, timeout=3):
     """访问可选的主机侧 STM32 HID REST 桥接，不直接操作 HID。"""
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(LIGHT_API_URL + path, data=data, method=method)
+    req = urllib.request.Request(camsettings.get("light_api_url").rstrip("/") + path,
+                                 data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -182,6 +204,12 @@ class PrinterMonitor:
 
     def _loop(self, url):
         while True:
+            # 打印机地址在 WebUI 中被修改/删除后, 旧地址的轮询线程自行退出
+            if not any(c.get("printer") == url for c in load_cams()):
+                with self.lock:
+                    self.threads.pop(url, None)
+                    self.cache.pop(url, None)
+                return
             started = time.monotonic()
             self._poll(url)
             time.sleep(max(0.5, PRINTER_POLL - (time.monotonic() - started)))
@@ -312,7 +340,7 @@ class PrinterMonitor:
 
 def load_cams():
     try:
-        with open(CAMS_FILE) as f:
+        with open(CAMS_FILE, encoding="utf-8") as f:
             cams = json.load(f)
         if not isinstance(cams, list):
             return []
@@ -328,7 +356,7 @@ def save_cams(cams):
     """原子写入: 先写临时文件再 rename, 避免并发请求/断电写出半个 JSON"""
     with CAMS_LOCK:
         tmp = CAMS_FILE + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cams, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CAMS_FILE)
 
@@ -359,6 +387,10 @@ def cam_display_name(cam):
 
 
 def _probe_display_name(cam):
+    if P.is_dshow(cam.get("device")):
+        return P.dshow_name(cam["device"]) if not P.dshow_name(cam["device"]).startswith("@") else cam.get("name", cam["id"])
+    if P.WINDOWS or P.is_http(cam.get("device")):
+        return cam.get("name", cam["id"])
     try:
         out = subprocess.run(["v4l2-ctl", "-d", cam["device"], "--info"],
                              capture_output=True, text=True, timeout=10).stdout or ""
@@ -377,10 +409,6 @@ def get_cam(cid):
     return None
 
 
-def stream_pid_file(cid):
-    return "/tmp/stream-%s.pid" % cid
-
-
 def is_online(cid):
     p = os.path.join(WEBROOT, cid + ".m3u8")
     try:
@@ -396,8 +424,14 @@ def v4l2(dev, *args, check=False, timeout=15):
 
 def list_formats(dev, cam=None):
     """枚举 MJPG 支持的分辨率/帧率 -> [{width,height,fps}]; cam.max_width/max_height 限制可选"""
-    out = v4l2(dev, "--list-formats-ext").stdout or ""
     fmts, cur, res = [], None, None
+    if P.is_dshow(dev):
+        want = (cam or {}).get("input_format", "mjpeg")
+        fmts = [{"width": f["width"], "height": f["height"], "fps": f["fps"]}
+                for f in P.dshow_formats(dev) if f["codec"] == want]
+        out = ""
+    else:
+        out = v4l2(dev, "--list-formats-ext").stdout or ""
     for line in out.splitlines():
         m = re.match(r"\s*\[\d+\]:\s*'(\w+)'", line)
         if m:
@@ -428,7 +462,10 @@ def list_formats(dev, cam=None):
 
 
 def list_controls(dev):
-    """枚举全部 v4l2 控制项 -> {name: {type,value,min,max,step,inactive}}"""
+    """枚举全部 v4l2 控制项 -> {name: {type,value,min,max,step,inactive}}
+    Windows(DirectShow) 不支持这些控制项, 返回空: 页面上不显示云台/画面调节"""
+    if P.WINDOWS or P.is_dshow(dev):
+        return {}
     out = v4l2(dev, "-L").stdout or ""
     res = {}
     for line in out.splitlines():
@@ -482,6 +519,8 @@ def kill_stream(cid):
 
 def usb_reset_by_vendor(vendor, device):
     """通过 authorized 开关强制重新枚举 USB 摄像头(部分固件切换模式需要)"""
+    if P.WINDOWS:
+        return False
     for d in glob.glob("/sys/bus/usb/devices/[0-9]*"):
         try:
             if open(os.path.join(d, "idVendor")).read().strip() == vendor:
@@ -503,6 +542,8 @@ def usb_reset_by_vendor(vendor, device):
 def switch_config(cam, w, h, fps):
     STREAMS.stop_cam(cam["id"])
     time.sleep(1)
+    if P.WINDOWS or P.is_dshow(cam.get("device")):
+        return True   # DirectShow: 分辨率直接由 ffmpeg 参数指定
     if cam.get("usb_reset") and cam.get("usb_vendor"):
         usb_reset_by_vendor(cam["usb_vendor"], cam["device"])
     ok = False
@@ -518,11 +559,22 @@ def switch_config(cam, w, h, fps):
     return ok
 
 
+def live_audio(cam):
+    """直播带声音: 麦克风由推流进程使用(仅 h264 推流模式)"""
+    return bool(cam and cam.get("audio_live") and cam.get("audio_device") and cam.get("mode") != "mjpeg")
+
+
+def live_audio_source(cam):
+    """直播带声音时录音从本机 HLS 取声音(麦克风被推流占用)"""
+    return os.path.join(WEBROOT, cam["id"] + ".m3u8") if live_audio(cam) else None
+
+
 class StreamManager:
-    """统一管理每个摄像头的流进程: h264 -> run_stream.sh(HLS), mjpeg -> mjpeg_server.py"""
+    """统一管理每个摄像头的流进程: h264 -> run_stream.py(HLS), mjpeg -> mjpeg_server.py"""
 
     def __init__(self):
         self.procs = {}
+        self.started = {}   # cid -> 启动时间: 刚启动还没出第一个片段时不算卡死
         self.sleeping = {}
         self.sleep_reason = {}
 
@@ -540,14 +592,20 @@ class StreamManager:
             logf = open(os.path.join(LOGDIR, "cam-%s.log" % cid), "ab")
         except OSError:
             logf = None
+        if live_audio(cam) and AUDIO is not None:
+            AUDIO.release_mic(cid)   # 麦克风交给推流, 录音之后改从直播流接着录
         if cam.get("mode") == "mjpeg":
-            cmd = ["python3", "/app/mjpeg_server.py", cid,
-                   cam["device"], str(self.mjpeg_port(cid))]
+            cmd = [P.PYTHON, os.path.join(P.APP_DIR, "mjpeg_server.py"), cid,
+                   P.effective_device(cam), str(self.mjpeg_port(cid))]
+        elif P.WINDOWS:
+            # Windows 没有 exec: 直接启动 ffmpeg, 这样停止推流时能直接结束它
+            cmd = run_stream.build(cam, WEBROOT)
         else:
-            cmd = ["bash", "/app/run_stream.sh", cid]
-        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                             stderr=logf or subprocess.DEVNULL)
+            cmd = [P.PYTHON, os.path.join(P.APP_DIR, "run_stream.py"), cid]
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=logf or subprocess.DEVNULL, **P.POPEN_FLAGS)
         self.procs[cid] = p
+        self.started[cid] = time.time()
         return p
 
     def stop_cam(self, cid):
@@ -584,6 +642,8 @@ class StreamManager:
                 except OSError:
                     stale = True
             n = self.stale_cnt.get(cid, 0)
+            if stale and p.poll() is None and time.time() - self.started.get(cid, 0) < 30:
+                continue    # 启动宽限期: 探测输入 + 第一个 2 秒片段, 网络/低帧率摄像头可能要十几秒
             if p.poll() is None and not stale:
                 self.stale_cnt[cid] = 0
                 continue
@@ -603,6 +663,8 @@ class StreamManager:
         # 休眠模式: 每 10 轮(~30s)检查打印机状态
         if self.cycle % 5 == 0:
             self._sleep_check()
+        if AUDIO is not None:
+            AUDIO.watch({c["id"]: c for c in load_cams()}, PRINTERS.state)
         for cam in load_cams():
             if not cam.get("printer"):
                 continue
@@ -632,6 +694,8 @@ class StreamManager:
                 continue
             if st in FINISHED_STATES:
                 # 打印完成: 仅在没有观众(页面关闭45s)时休眠, 避免正在观看时流被停掉
+                if live_audio(cam) and AUDIO is not None and AUDIO.status(cid) and not AUDIO.status(cid)["auto"]:
+                    continue    # 正在从直播流手动录音, 先不休眠
                 if time.time() - LAST_SEEN[0] > 45:
                     self.stop_cam(cid)
                     self.sleeping[cid] = True
@@ -663,6 +727,8 @@ class StreamManager:
             cid = cam["id"]
             if self.sleeping.get(cid):
                 continue
+            if live_audio(cam) and AUDIO is not None and AUDIO.status(cid):
+                continue    # 正在从直播流录音, 不能休眠
             if time.time() - LAST_SEEN[0] > 45:
                 self.stop_cam(cid)
                 self.sleeping[cid] = True
@@ -683,17 +749,15 @@ class TimelapseManager:
 
     def _cmd(self, cid, d, start_number=None):
         cam = get_cam(cid) or {}
-        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-rw_timeout", "15000000",
-                "-fflags", "+discardcorrupt",
-                "-live_start_index", "-1",
-                "-i", (cam.get("device") if str(cam.get("device", "")).startswith(("http://", "https://"))
-                       else os.path.join(WEBROOT, cid + ".m3u8")),
-                "-vf", "fps=1/%d" % TIMELAPSE_INTERVAL]
-        if str(cam.get("device", "")).startswith(("http://", "https://")):
-            args[args.index("-live_start_index"):args.index("-live_start_index") + 2] = []
-            args.insert(args.index("-i"), "-f")
-            args.insert(args.index("-i"), "mpjpeg")
+        dev = P.effective_device(cam)
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rw_timeout", "15000000",
+                "-fflags", "+discardcorrupt"]
+        if P.is_http(dev):
+            # 网络 MJPEG 直接抓; 按到达时间计时, 否则低帧率源的抓帧间隔会被拉长
+            args += ["-f", "mpjpeg", "-i", dev, "-vf", "%s,fps=1/%d" % (P.REALTIME_PTS, TIMELAPSE_INTERVAL)]
+        else:
+            args += ["-live_start_index", "-1", "-i", os.path.join(WEBROOT, cid + ".m3u8"),
+                     "-vf", "fps=1/%d" % TIMELAPSE_INTERVAL]
         if start_number is not None:
             args += ["-start_number", str(start_number)]
         args += ["-f", "image2", "-q:v", "2",
@@ -703,16 +767,16 @@ class TimelapseManager:
     def _spawn(self, cid, d, start_number):
         os.makedirs(d, exist_ok=True)
         cam = get_cam(cid) or {}
-        device = str(cam.get("device", ""))
+        device = P.effective_device(cam)
         snapshot_url = None
-        if device.startswith(("http://", "https://")):
+        if P.is_http(device) and "action=stream" in device:
             snapshot_url = device.replace("action=stream", "action=snapshot")
         elif cam.get("mode") == "mjpeg":
             # MJPEG 模式没有 HLS 清单, 直接向本机 mjpeg_server 要单帧
             snapshot_url = "tcp://127.0.0.1:%d" % STREAMS.mjpeg_port(cid)
         if snapshot_url:
             return subprocess.Popen(
-                ["python3", "/app/timelapse_snapshot.py", snapshot_url, d,
+                [P.PYTHON, os.path.join(P.APP_DIR, "timelapse_snapshot.py"), snapshot_url, d,
                  str(start_number), str(TIMELAPSE_INTERVAL)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return subprocess.Popen(self._cmd(cid, d, start_number),
@@ -740,7 +804,9 @@ class TimelapseManager:
             return
         self.active[cid] = {"proc": p, "dir": d, "started": started,
                             "filename": cam.get("_tl_filename", ""),
-                            "spawned": time.time()}
+                            "spawned": time.time(),
+                            # 网络摄像头的原始快照没有经过 rotate, 合成时再旋转
+                            "raw_rotate": self._raw_rotate(cam)}
         print("[timelapse] %s 打印机开始打印, 开始延时拍摄 -> %s" % (cid, d), flush=True)
 
     def resume(self, cam):
@@ -768,10 +834,62 @@ class TimelapseManager:
                 return False
             self.active[cid] = {"proc": p, "dir": d, "started": started,
                                 "filename": cam.get("_tl_filename", ""),
-                            "spawned": time.time()}
+                            "spawned": time.time(),
+                            # 网络摄像头的原始快照没有经过 rotate, 合成时再旋转
+                            "raw_rotate": self._raw_rotate(cam)}
             print("[timelapse] %s 恢复续拍 %s (已有%d帧, 从%d继续)" % (cid, d, n, n + 1), flush=True)
             return True
         return False
+
+    @staticmethod
+    def _raw_rotate(cam):
+        if P.is_http(P.effective_device(cam)):
+            return int(cam.get("rotate", 0) or 0) % 360
+        return 0
+
+    def _grab_final_frame(self, cid, d):
+        """打印结束后补抓一帧: Klipper 报告完成时结束 G-code 已执行, 喷头已归位, 能看清成品。
+        失败不影响合成(仍会停在最后一张抓到的帧上)。"""
+        cam = get_cam(cid)
+        if not cam:
+            return False
+        nums = [int(m.group(1)) for f in glob.glob(os.path.join(d, "frame_*.jpg"))
+                for m in [re.search(r"frame_(\d+)\.jpg$", f)] if m]
+        out = os.path.join(d, "frame_%06d.jpg" % (max(nums, default=0) + 1))
+        device = P.effective_device(cam)
+        data = b""
+        try:
+            if device.startswith(("http://", "https://")) and "action=stream" in device:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(device.replace("action=stream", "action=snapshot"), timeout=20) as r:
+                    data = r.read()
+            elif device.startswith(("http://", "https://")):
+                data = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                                       "-f", "mpjpeg", "-i", device, "-frames:v", "1",
+                                       "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1"],
+                                      capture_output=True, timeout=20).stdout
+            elif cam.get("mode") == "mjpeg":
+                with socket.create_connection(("127.0.0.1", STREAMS.mjpeg_port(cid)), timeout=10) as s:
+                    s.sendall(b"SNAP\n")
+                    while True:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+            else:
+                data = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                                       "-live_start_index", "-1", "-i", os.path.join(WEBROOT, cid + ".m3u8"),
+                                       "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2",
+                                       "pipe:1"], capture_output=True, timeout=30).stdout
+        except Exception as e:
+            print("[timelapse] %s 补抓成品帧失败: %s" % (cid, e), flush=True)
+            return False
+        if data[:2] != b"\xff\xd8":
+            print("[timelapse] %s 补抓成品帧失败: 没有拿到图像" % cid, flush=True)
+            return False
+        with open(out, "wb") as f:
+            f.write(data)
+        return True
 
     def stop(self, cam):
         cid = cam["id"]
@@ -791,6 +909,8 @@ class TimelapseManager:
     def _assemble(self, cam, a):
         cid = cam["id"]
         d = a["dir"]
+        if self._grab_final_frame(cid, d):
+            print("[timelapse] %s 已补抓成品帧" % cid, flush=True)
         try:
             frames = sorted(glob.glob(os.path.join(d, "frame_*.jpg")))
         except Exception as e:
@@ -805,18 +925,28 @@ class TimelapseManager:
         if fname:
             name += "_" + fname.strip("_")
         out = os.path.join(TIMELAPSE_ROOT, cid, name + ".mp4")
+        cur = get_cam(cid) or cam
+        hold = cur.get("timelapse_hold")
+        hold = TIMELAPSE_HOLD if hold is None else max(0, min(60, int(hold)))
+        vf = []
+        if a.get("raw_rotate") in ROTATE_FILTERS:
+            vf.append(ROTATE_FILTERS[a["raw_rotate"]])
+        if hold:
+            # 结尾定格: 复制最后一帧(成品)停留 hold 秒, 方便看清打印结果
+            vf.append("tpad=stop_mode=clone:stop_duration=%d" % hold)
         try:
             r = subprocess.run(
                 ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                  "-framerate", str(TIMELAPSE_FPS),
                  "-pattern_type", "sequence", "-start_number", "1",
-                 "-i", os.path.join(d, "frame_%06d.jpg"),
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                 "-i", os.path.join(d, "frame_%06d.jpg")] +
+                (["-vf", ",".join(vf)] if vf else []) +
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                  "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                  out], timeout=1800)
             if r.returncode == 0:
-                print("[timelapse] %s 完成: %s (%d帧, %.1fs视频)" %
-                      (cid, out, len(frames), len(frames) / TIMELAPSE_FPS), flush=True)
+                print("[timelapse] %s 完成: %s (%d帧, %.1fs视频, 结尾定格%ds)" %
+                      (cid, out, len(frames), len(frames) / TIMELAPSE_FPS + hold, hold), flush=True)
             else:
                 print("[timelapse] %s 合成失败 rc=%d" % (cid, r.returncode), flush=True)
         except Exception as e:
@@ -877,6 +1007,31 @@ class TimelapseManager:
         self.watch()
 
 
+AUTH_OK = {}  # 已验证的 Authorization 头 -> 过期时间
+MEDIAMTX_STATE = {"ok": None, "hosts": None, "error": None}
+
+
+def sync_mediamtx():
+    """把 WebUI 设置的局域网 IP 下发到 mediamtx(webrtcAdditionalHosts)。
+    mediamtx 重启后会丢失, 所以 watchdog 也会定期调用。未在 WebUI 设置时不改动 mediamtx。"""
+    if camsettings.source("host_ip") != "webui":
+        MEDIAMTX_STATE.update(ok=None, hosts=None, error=None)
+        return
+    want = [h.strip() for h in str(camsettings.get("host_ip")).split(",") if h.strip()]
+    try:
+        cur = http_json(MEDIAMTX_API + "/v3/config/global/get", timeout=3).get("webrtcAdditionalHosts") or []
+        if sorted(cur) != sorted(want):
+            body = json.dumps({"webrtcAdditionalHosts": want}).encode()
+            req = urllib.request.Request(MEDIAMTX_API + "/v3/config/global/patch", data=body, method="PATCH")
+            req.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(req, timeout=3) as r:
+                r.read()
+            print("[mediamtx] webrtcAdditionalHosts -> %s" % want, flush=True)
+        MEDIAMTX_STATE.update(ok=True, hosts=want, error=None)
+    except Exception as e:
+        MEDIAMTX_STATE.update(ok=False, hosts=want, error=str(e))
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=WEBROOT, **kw)
@@ -894,14 +1049,21 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def _authorized(self):
-        if not AUTH_PASSWORD:
+        if not camsettings.auth_mode()[0]:
             return True
         h = self.headers.get("Authorization", "")
         if h.startswith("Basic "):
+            # 密码用 PBKDF2 存储, 校验较慢; 对已验证过的请求头做短时缓存(HLS 每秒都有请求)
+            key = (h, camsettings.load().get("auth_password_hash"), camsettings.get("auth_user"))
+            now = time.time()
+            if AUTH_OK.get(key, 0) > now:
+                return True
             try:
                 user, _, pw = base64.b64decode(h[6:]).decode("utf-8").partition(":")
-                if hmac.compare_digest(user.encode(), AUTH_USER.encode()) and \
-                        hmac.compare_digest(pw.encode(), AUTH_PASSWORD.encode()):
+                if camsettings.check_password(user, pw):
+                    if len(AUTH_OK) > 256:
+                        AUTH_OK.clear()
+                    AUTH_OK[key] = now + 600
                     return True
             except Exception:
                 pass
@@ -939,7 +1101,7 @@ class Handler(SimpleHTTPRequestHandler):
         online = (STREAMS.procs.get(cam["id"]) is not None and
                   STREAMS.procs[cam["id"]].poll() is None) if cam.get("mode") == "mjpeg" else is_online(cam["id"])
         return {"id": cam["id"], "name": cam_display_name(cam),
-                "device": cam["device"],
+                "device": P.mask_device(cam["device"]),
                 "sleeping": STREAMS.sleeping.get(cam["id"], False),
                 "sleep_reason": STREAMS.sleep_reason.get(cam["id"]),
                 "mode": cam.get("mode", "h264"),
@@ -952,15 +1114,101 @@ class Handler(SimpleHTTPRequestHandler):
                 "printer": bool(cam.get("printer")),
                 "printer_light": cam.get("printer_light"),
                 "online": online,
-                "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False}
+                "timelapse": bool(TIMELAPSE.active.get(cam["id"])) if TIMELAPSE else False,
+                "audio": bool(cam.get("audio_device")),
+                "audio_live": live_audio(cam),
+                "recording": AUDIO.status(cam["id"]) if AUDIO else None}
+
+    def _send_file(self, p, ctype, download=False):
+        """发送文件, 支持 Range(音频播放器拖动进度需要)"""
+        size = os.path.getsize(p)
+        start, end = 0, size - 1
+        rng = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+        if rng and (rng.group(1) or rng.group(2)):
+            if rng.group(1):
+                start = int(rng.group(1))
+                end = int(rng.group(2)) if rng.group(2) else size - 1
+            else:
+                start = max(0, size - int(rng.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename=\"%s\"" % os.path.basename(p))
+        self.end_headers()
+        with open(p, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            try:
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def do_GET(self):
         if not self._authorized():
             return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/api/info":
-            self._json({"webrtc_url": WEBRTC_URL, "auth": bool(AUTH_PASSWORD),
+            self._json({"webrtc_url": camsettings.get("webrtc_url"),
+                        "auth": camsettings.auth_mode()[0],
                         "light_max_brightness": LIGHT_MAX_BRIGHTNESS})
+            return
+        m = re.match(r"^/api/cam/([^/]+)/audio$", path)
+        if m:
+            cam = get_cam(m.group(1))
+            if not cam:
+                self._json({"error": "no such camera"}, 404)
+                return
+            cid = cam["id"]
+            self._json({"device": cam.get("audio_device") or "", "auto": bool(cam.get("audio_print")),
+                        "recording": AUDIO.status(cid), "error": AUDIO.errors.get(cid),
+                        "files": AUDIO.files(cid)})
+            return
+        m = re.match(r"^/api/cam/([^/]+)/audio/file/([^/]+)$", path)
+        if m:
+            p = AUDIO.file_path(m.group(1), urllib.parse.unquote(m.group(2)))
+            if not p:
+                self._json({"error": "no such file"}, 404)
+                return
+            self._send_file(p, "audio/mpeg",
+                            download=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("dl"))
+            return
+        if path == "/api/settings":
+            self._json({"system": camsettings.public_system(), "cameras": load_cams(),
+                        "devices": camsettings.list_devices(),
+                        "audio_devices": camaudio.list_devices(),
+                        "platform": "windows" if P.WINDOWS else "linux",
+                        "mediamtx": MEDIAMTX_STATE})
+            return
+        if path == "/api/settings/formats":
+            # 设置页选好摄像头后, 列出它支持的分辨率/帧率供选择
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            dev = (q.get("device") or [""])[0]
+            fmt = (q.get("input_format") or ["mjpeg"])[0]
+            if not camsettings.DEVICE_RE.match(dev) or not P.is_local(dev) or fmt not in ("mjpeg", "h264", "yuyv422"):
+                self._json({"formats": []})
+                return
+            try:
+                fmts = list_formats(dev, {"input_format": fmt})
+            except Exception:
+                fmts = []
+            fmts.sort(key=lambda f: (-f["width"] * f["height"], -f["fps"]))
+            self._json({"formats": fmts})
             return
         if path == "/api/light/health":
             try:
@@ -1065,7 +1313,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not cam:
                 self._json({"error": "no such camera"}, 404)
                 return
-            if str(cam.get("device", "")).startswith(("http://", "https://")):
+            if not P.is_local(cam.get("device")):
                 controls, formats = {}, []
             else:
                 try:
@@ -1082,8 +1330,166 @@ class Handler(SimpleHTTPRequestHandler):
             return
         self._static(path)
 
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if n > 65536:
+                raise ValueError("body too large")
+            d = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(d, dict):
+                raise ValueError("json object required")
+            return d
+        except Exception:
+            self._json({"error": "bad json"}, 400)
+            return None
+
+    def do_DELETE(self):
+        if not self._authorized():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        m = re.match(r"^/api/cam/([^/]+)/audio/file/([^/]+)$", path)
+        if m:
+            cid, name = m.group(1), urllib.parse.unquote(m.group(2))
+            p = AUDIO.file_path(cid, name)
+            if not p:
+                self._json({"error": "no such file"}, 404)
+                return
+            st = AUDIO.status(cid)
+            if st and st["file"] == name:
+                self._json({"error": "正在录音的文件不能删除, 先停止录音"}, 400)
+                return
+            os.unlink(p)
+            print("[audio] %s 删除录音 %s" % (cid, name), flush=True)
+            self._json({"ok": True})
+            return
+        m = re.match(r"^/api/settings/cameras/([^/]+)$", path)
+        if not m:
+            self._json({"error": "not found"}, 404)
+            return
+        cid = m.group(1)
+        with CAMS_LOCK:
+            cams = load_cams()
+            if not any(c.get("id") == cid for c in cams):
+                self._json({"error": "no such camera"}, 404)
+                return
+            new = [c for c in cams if c.get("id") != cid]
+        save_cams(new)
+        STREAMS.stop_cam(cid)
+        STREAMS.sleeping.pop(cid, None)
+        if TIMELAPSE is not None and cid in TIMELAPSE.active:
+            TIMELAPSE.stop({"id": cid})
+        AUDIO.stop(cid)
+        print("[settings] 删除摄像头 %s" % cid, flush=True)
+        self._json({"ok": True})
+
+    def _settings_post(self, path):
+        """WebUI 设置页: 系统设置 / 摄像头增删改 / 测试打印机"""
+        req = self._body()
+        if req is None:
+            return
+        if path == "/api/settings/system":
+            s, err = camsettings.update_system(req)
+            if err:
+                self._json({"error": err}, 400)
+                return
+            threading.Thread(target=sync_mediamtx, daemon=True).start()
+            print("[settings] 系统设置已更新", flush=True)
+            self._json({"ok": True, "system": camsettings.public_system()})
+            return
+        if path == "/api/settings/test-audio":
+            dev = str(req.get("device") or "").strip()
+            if not camaudio.DEVICE_RE.match(dev):
+                self._json({"error": "请选择麦克风"}, 400)
+                return
+            if any(a["device"] == dev for a in AUDIO.active.values()):
+                self._json({"error": "这个麦克风正在录音, 先停止录音再试听"}, 409)
+                return
+            if any(live_audio(c) and c.get("audio_device") == dev and STREAMS.procs.get(c["id"])
+                   and STREAMS.procs[c["id"]].poll() is None for c in load_cams()):
+                self._json({"error": "这个麦克风正用于直播声音, 直接打开画面听即可(或先关闭「直播带声音」再试听)"}, 409)
+                return
+            data, err = camaudio.test_clip(dev, 3)
+            if err:
+                self._json({"error": err}, 502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/settings/test-printer":
+            url = str(req.get("url") or "").strip().rstrip("/")
+            cam, err = camsettings.clean_camera({"printer": url, "device": "/dev/null"})
+            if err:
+                self._json({"error": err}, 400)
+                return
+            url = cam.get("printer", "")
+            try:
+                info = http_json(url + "/printer/info", timeout=5).get("result") or {}
+                st = (PrinterMonitor()._parse(url, http_json(url + PRINTER_QUERY)["result"]["status"])
+                      if info else {})
+                self._json({"ok": True, "url": url, "state": info.get("state"),
+                            "hostname": info.get("hostname"),
+                            "version": info.get("software_version"),
+                            "print_state": st.get("state")})
+            except Exception as e:
+                self._json({"error": "连接 %s 失败: %s" % (url, e)}, 502)
+            return
+        if path == "/api/settings/cameras":
+            cid = str(req.get("id") or "").strip().lower()
+            if not camsettings.ID_RE.match(cid):
+                self._json({"error": "ID 只能用小写字母、数字、_ 和 -, 最长 32 位"}, 400)
+                return
+            if get_cam(cid):
+                self._json({"error": "ID %s 已存在" % cid}, 400)
+                return
+            cam, err = camsettings.clean_camera(req, {"id": cid})
+            if err:
+                self._json({"error": err}, 400)
+                return
+            with CAMS_LOCK:
+                cams = load_cams()
+            cams.append(cam)
+            save_cams(cams)
+            STREAMS.start_cam(cam)
+            print("[settings] 新增摄像头 %s" % cid, flush=True)
+            self._json({"ok": True, "camera": cam})
+            return
+        m = re.match(r"^/api/settings/cameras/([^/]+)$", path)
+        if m:
+            cid = m.group(1)
+            old = get_cam(cid)
+            if not old:
+                self._json({"error": "no such camera"}, 404)
+                return
+            cam, err = camsettings.clean_camera(req, old)
+            if err:
+                self._json({"error": err}, 400)
+                return
+            with CAMS_LOCK:
+                cams = load_cams()
+            cams = [cam if c.get("id") == cid else c for c in cams]
+            save_cams(cams)
+            restart = (any(old.get(k) != cam.get(k) for k in camsettings.STREAM_FIELDS)
+                       or live_audio(old) != live_audio(cam)
+                       or (live_audio(cam) and old.get("audio_device") != cam.get("audio_device")))
+            if restart and not STREAMS.sleeping.get(cid):
+                STREAMS.start_cam(cam)
+            if old.get("light_auto") and not cam.get("light_auto") and LIGHT_AUTOMATION:
+                LIGHT_AUTOMATION.wants.pop(cid, None)
+            _NAME_CACHE.pop(old.get("device"), None)
+            print("[settings] 更新摄像头 %s%s" % (cid, ", 重启推流" if restart else ""), flush=True)
+            self._json({"ok": True, "camera": cam, "restarted": restart})
+            return
+        self._json({"error": "not found"}, 404)
+
     def do_POST(self):
         if not self._authorized():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/api/settings/"):
+            self._settings_post(path)
             return
         m = re.match(r"^/api/light/(power|brightness|color)$", self.path)
         if m:
@@ -1122,9 +1528,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json({"error": "cmd must be pause/resume/cancel"}, 400)
                 return
             try:
+                # Moonraker 接口是 /printer/print/{pause,resume,cancel}
+                # (以前写成 /printer/pause, 一直 404, 导致暂停/取消无效)
                 with urllib.request.urlopen(urllib.request.Request(
-                        cam["printer"] + "/printer/" + cmd, method="POST"),
-                        timeout=5) as r:
+                        cam["printer"] + "/printer/print/" + cmd, data=b"", method="POST"),
+                        timeout=10) as r:
                     r.read()
                 self._json({"ok": True})
             except Exception as e:
@@ -1154,6 +1562,25 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json({"ok": True, "on": on, "kind": "phrozen_arco"})
             except Exception as e:
                 self._json({"error": "printer light command failed: %s" % e}, 502)
+            return
+        m = re.match(r"^/api/cam/([^/]+)/audio/(start|stop)$", path)
+        if m:
+            cam = get_cam(m.group(1))
+            if not cam:
+                self._json({"error": "no such camera"}, 404)
+                return
+            if m.group(2) == "stop":
+                a = AUDIO.stop(cam["id"])
+                self._json({"ok": True, "file": os.path.basename(a["path"]) if a else None})
+                return
+            req = self._body()
+            if req is None:
+                return
+            a, err = AUDIO.start(cam, auto=False, label=str(req.get("label") or ""))
+            if err:
+                self._json({"error": err}, 400)
+                return
+            self._json({"ok": True, "recording": AUDIO.status(cam["id"])})
             return
         m = re.match(r"^/api/cam/([^/]+)/wake$", self.path)
         if m:
@@ -1187,7 +1614,7 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             self._json({"error": "bad json"}, 400)
             return
-        if str(cam.get("device", "")).startswith(("http://", "https://")):
+        if not P.is_local(cam.get("device")):
             controls = {}
         else:
             try:
@@ -1294,9 +1721,14 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8081
+    init_data_dir()
+    # 拓竹 P1/A1 摄像头桥接(只监听本机); 子进程(run_stream.py/mjpeg_server.py)通过环境变量拿到端口
+    os.environ["CAMLIVE_BAMBU_PORT"] = str(P.BAMBU_PORT)
+    BAMBU = bambu.BridgeServer(P.BAMBU_PORT, lambda cid: (get_cam(cid) or {}).get("device"))
     STREAMS = StreamManager()
     PRINTERS = PrinterMonitor()
     TIMELAPSE = TimelapseManager()
+    AUDIO = camaudio.Recorder(TIMELAPSE_ROOT, live_audio_source)
     LIGHT_AUTOMATION = LightAutomation()
     LAST_SEEN = [time.time()]  # 页面心跳(任意观众)
     for cam in load_cams():
@@ -1312,9 +1744,13 @@ if __name__ == "__main__":
                 TIMELAPSE.last_state[cam["id"]] = st
 
     def watchdog():
+        n = 0
         while True:
             time.sleep(3)
             STREAMS.check()
+            n += 1
+            if n % 20 == 1:  # ~1 分钟同步一次 mediamtx 设置
+                sync_mediamtx()
 
     threading.Thread(target=watchdog, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
