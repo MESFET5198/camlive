@@ -29,7 +29,7 @@ with open(os.environ.get("CAMLIVE_CAMS", os.path.join(camplatform.DATA_DIR, "cam
 W, H, FPS = int(cam.get("width", 1280)), int(cam.get("height", 720)), int(cam.get("fps", 25))
 
 if dev.startswith(("http://", "https://")):
-    input_args = ["-f", "mpjpeg", "-i", dev]
+    input_args = ["-f", "mpjpeg", "-i", camplatform.resolve_url(dev)[0]]
 else:
     # 输入格式跟随配置(例如 Insta360 只有 h264 才有高分辨率), 输出统一重编码为 MJPEG
     # Linux: v4l2; Windows: DirectShow
